@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+dist/
+build/
+*.deb
+.sandbox_state/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+.env

@@ -1,0 +1,311 @@
+"""Comprehensive test suite for the FritShield Unity sandbox."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from fritshield_unity.ai_router import UnityAIRouter, validate_genui_blueprint
+from fritshield_unity.hive_bus import HubAndSpokeHiveBus
+from fritshield_unity.hud_server import UnityRuntime, create_unity_server
+from fritshield_unity.orchestrator import UnityOrchestrator
+from fritshield_unity.skillset import SkillExecutor, SkillSecurityError, UnityAuditLedger
+from deb_builder.build_debs import build_all
+
+
+class TestUnitySandbox(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.ledger = UnityAuditLedger(self.root / "unity_audit.jsonl")
+        self.bus = HubAndSpokeHiveBus(
+            sandbox_mode=True,
+            live_hive_snapshot=str(self.root / "no_live_hive.json"),
+            live_updater_status=str(self.root / "no_live_updater.json"),
+        )
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_tiered_guardrails_audit_chain_and_role_isolation(self) -> None:
+        host_exec = SkillExecutor(role="host", audit_ledger=self.ledger, sandbox_mode=True, hive_bus=self.bus)
+        node_exec = SkillExecutor(role="node", audit_ledger=self.ledger, sandbox_mode=True, hive_bus=self.bus)
+
+        # 1. Read-only auto-executes immediately
+        ro = host_exec.request_skill("hive_fleet_status")
+        self.assertEqual(ro["status"], "executed")
+        self.assertTrue(ro["ok"])
+        self.assertIn("laptop-tier0-sandbox", ro["output"])
+
+        # 2. Mutating/privileged requires 1-click HUD approval card
+        pending = host_exec.request_skill("clam_scan_path", {"path": "/tmp"})
+        self.assertEqual(pending["status"], "approval_required")
+        apr_id = pending["approval"]["approval_id"]
+        self.assertEqual(len(host_exec.list_approvals()), 1)
+
+        # Approve executes once and rejects replay
+        approved = host_exec.decide_approval(apr_id, approve=True)
+        self.assertEqual(approved["status"], "executed")
+        self.assertEqual(approved["mode"], "sandbox_simulated")
+        with self.assertRaises(SkillSecurityError):
+            host_exec.decide_approval(apr_id, approve=True)
+
+        # Reject path never executes
+        p2 = host_exec.request_skill("pull_suite_updates")
+        rej = host_exec.decide_approval(p2["approval"]["approval_id"], approve=False)
+        self.assertEqual(rej["status"], "rejected")
+
+        # 3. Path traversal & injection rejected
+        for bad_path in ("/etc/shadow", "/tmp/../etc/passwd", "/tmp; rm -rf /"):
+            with self.assertRaises(SkillSecurityError):
+                host_exec.request_skill("clam_scan_path", {"path": bad_path})
+
+        # 4. Host-only skills NEVER exposed or runnable on Node role
+        node_skill_ids = {s["id"] for s in node_exec.list_skills()}
+        for host_only in (
+            "generate_pair_code",
+            "dispatch_node_command",
+            "post_install_doctor_fix",
+            "c2_set_posture",
+            "apply_advice",
+            "webshield_baseline",
+            "usbguard_block_device",
+        ):
+            self.assertNotIn(host_only, node_skill_ids)
+        self.assertIn("pair_with_host", node_skill_ids)
+        self.assertIn("discover_host", node_skill_ids)
+        with self.assertRaises(SkillSecurityError):
+            node_exec.request_skill("generate_pair_code")
+        with self.assertRaises(SkillSecurityError):
+            node_exec.request_skill("c2_set_posture", {"node_id": "*", "posture": "CONTAINMENT"})
+
+        # 5. SHA-256 forensic audit chain verifies cleanly
+        ver = self.ledger.verify()
+        self.assertTrue(ver["valid"])
+        self.assertGreaterEqual(ver["entries"], 5)
+
+    def test_ai_router_skills_genui_and_hub_pairing_roundtrip(self) -> None:
+        host_exec = SkillExecutor(role="host", audit_ledger=self.ledger, sandbox_mode=True, hive_bus=self.bus)
+        host_ai = UnityAIRouter(executor=host_exec, hive_bus=self.bus, use_ollama=False)
+
+        # Pull-only boundary blocks publish/push prompts
+        blocked = host_ai.handle_request("run git push and publish-release")
+        self.assertFalse(blocked["ok"])
+        self.assertEqual(blocked["intent"], "blocked")
+
+        # GenUI layout synthesis
+        gen = host_ai.handle_request("build a fleet dashboard layout")
+        self.assertTrue(gen["ok"])
+        self.assertEqual(gen["intent"], "genui")
+        self.assertEqual(gen["blueprint"]["name"], "Fleet & Hub-and-Spoke C2")
+
+        # Conversational layout refinement adds widgets without wiping existing view
+        refined = host_ai.handle_request(
+            "add usbguard and webshield to my dashboard",
+            current_blueprint=gen["blueprint"],
+        )
+        self.assertTrue(refined["ok"])
+        self.assertEqual(refined["intent"], "genui")
+        wtypes = {w["type"] for w in refined["blueprint"]["widgets"]}
+        self.assertIn("usbguard_matrix", wtypes)
+        self.assertIn("webshield_panel", wtypes)
+        self.assertIn("fleet_map", wtypes)
+
+        # Hub-and-spoke AI message relay
+        msg = host_ai.handle_request("message laptop-tier0-sandbox: verify auditd rules")
+        self.assertTrue(msg["ok"])
+        self.assertEqual(msg["intent"], "fleet_message")
+        self.assertEqual(msg["fleet_result"]["routed_via"], "host-hub")
+
+        # Host issues pairing code via AI -> Operator approves -> Node redeems via AI -> Operator approves
+        pair_req = host_ai.handle_request("generate a new pairing key for laptop")
+        self.assertEqual(pair_req["intent"], "approval_required")
+        issued_exec = host_exec.decide_approval(pair_req["approval"]["approval_id"], approve=True)
+        issued_code = json.loads(issued_exec["output"])["issued"]["pair_code"]
+        self.assertTrue(issued_code.startswith("FRIT-"))
+
+        node_exec = SkillExecutor(role="node", audit_ledger=self.ledger, sandbox_mode=True, hive_bus=self.bus)
+        node_ai = UnityAIRouter(executor=node_exec, hive_bus=self.bus, use_ollama=False)
+        node_req = node_ai.handle_request(f"pair with host using {issued_code}")
+        self.assertEqual(node_req["intent"], "approval_required")
+        paired_exec = node_exec.decide_approval(node_req["approval"]["approval_id"], approve=True)
+        paired_data = json.loads(paired_exec["output"])["paired"]
+        self.assertTrue(paired_data["ok"])
+        self.assertEqual(paired_data["token_mode"], "0600 fritshield:fritshield")
+
+    def test_hud_http_loopback_csrf_and_role_switch(self) -> None:
+        # Must refuse non-loopback binding
+        with self.assertRaises(ValueError):
+            create_unity_server(host="0.0.0.0", port=0)
+
+        rt = UnityRuntime(role="host", state_dir=self.root / "hud_state", sandbox_mode=True)
+        srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # GET / injects token and returns HTML
+            conn.request("GET", "/", headers={"Host": f"127.0.0.1:{port}"})
+            r = conn.getresponse()
+            html = r.read().decode("utf-8")
+            self.assertEqual(r.status, 200)
+            self.assertIn(rt.token, html)
+
+            # POST without X-Unity-Token is rejected (401)
+            conn.request(
+                "POST",
+                "/api/v1/ai/ask",
+                body=json.dumps({"prompt": "check system health"}),
+                headers={"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+            )
+            r_unauth = conn.getresponse()
+            r_unauth.read()
+            self.assertEqual(r_unauth.status, 401)
+
+            # POST with valid token works
+            auth_headers = {
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Unity-Token": rt.token,
+            }
+            conn.request("POST", "/api/v1/pipeline/next", body="{}", headers=auth_headers)
+            r_pipe = conn.getresponse()
+            pipe_data = json.loads(r_pipe.read().decode("utf-8"))
+            self.assertEqual(r_pipe.status, 200)
+            self.assertEqual(pipe_data["pipeline"]["completed_stages"], 1)
+
+            # Switch sandbox role to node and verify Host-only skills disappear
+            conn.request("POST", "/api/v1/sandbox/role", body=json.dumps({"role": "node"}), headers=auth_headers)
+            r_role = conn.getresponse()
+            role_data = json.loads(r_role.read().decode("utf-8"))
+            self.assertEqual(r_role.status, 200)
+            self.assertEqual(role_data["state"]["package_name"], "fritshield-unity-node")
+            self.assertEqual(role_data["state"]["pipeline"]["total_stages"], 5)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_dual_deb_builder_host_and_node_packages(self) -> None:
+        dist = self.root / "dist"
+        host_deb, node_deb = build_all(dist, version="0.1.0")
+        self.assertTrue(host_deb.is_file())
+        self.assertTrue(node_deb.is_file())
+
+        host_ctrl = subprocess.run(["dpkg-deb", "--info", str(host_deb)], check=True, capture_output=True, text=True).stdout
+        node_ctrl = subprocess.run(["dpkg-deb", "--info", str(node_deb)], check=True, capture_output=True, text=True).stdout
+        self.assertIn("Package: fritshield-unity-host", host_ctrl)
+        self.assertIn("clamav-daemon", host_ctrl)
+        self.assertIn("usbguard", host_ctrl)
+        self.assertIn("Package: fritshield-unity-node", node_ctrl)
+        self.assertIn("auditd", node_ctrl)
+        self.assertNotIn("clamav-daemon", node_ctrl)
+        self.assertNotIn("usbguard", node_ctrl)
+
+        for deb_file, expected_desktop in (
+            (host_deb, "fritshield-unity-host.desktop"),
+            (node_deb, "fritshield-unity-node.desktop"),
+        ):
+            contents = subprocess.run(["dpkg-deb", "--contents", str(deb_file)], check=True, capture_output=True, text=True).stdout
+            self.assertIn("/usr/bin/fritshield-unity-hud", contents)
+            self.assertIn(expected_desktop, contents)
+            self.assertIn("/etc/fritshield-unity/role.conf", contents)
+            for forbidden in ("publish-release", "sftp-mirror", ".env", "id_ed25519"):
+                self.assertNotIn(forbidden, contents)
+
+    def test_genui_blueprint_validation_rejects_unknown_widgets(self) -> None:
+        bp = validate_genui_blueprint(
+            {
+                "name": "Test",
+                "widgets": [
+                    {"type": "evil_xss_script", "title": "bad", "col_span": 12},
+                    {"type": "fleet_map", "title": "Good", "col_span": 99},
+                ],
+            }
+        )
+        self.assertEqual(len(bp["widgets"]), 1)
+        self.assertEqual(bp["widgets"][0]["type"], "fleet_map")
+        self.assertEqual(bp["widgets"][0]["col_span"], 12)
+
+    def test_cli_in_ui_slash_commands_and_cloud_byok_engine(self) -> None:
+        import os
+        from unittest import mock
+        from fritshield_unity.ai_router import CloudKeyStore
+
+        key_store = CloudKeyStore(self.root / "cloud_gemini.key")
+        saved = key_store.save_key("EXAMPLE-SANDBOX-KEY-0000-12345678")
+        self.assertTrue(saved["configured"])
+        self.assertEqual(saved["fingerprint"], "****5678")
+        self.assertNotIn("EXAMPLE-SANDBOX-KEY", json.dumps(saved))
+        self.assertEqual(os.stat(self.root / "cloud_gemini.key").st_mode & 0o777, 0o600)
+
+        host_exec = SkillExecutor(role="host", audit_ledger=self.ledger, sandbox_mode=True, hive_bus=self.bus)
+        ai = UnityAIRouter(executor=host_exec, hive_bus=self.bus, cloud_keys=key_store, provider="cloud_gemini")
+
+        # Embedded CLI-in-UI slash commands
+        help_res = ai.handle_request("/help")
+        self.assertTrue(help_res["ok"])
+        self.assertEqual(help_res["provider"], "cli_in_ui")
+
+        doc_res = ai.handle_request("/doctor")
+        self.assertTrue(doc_res["ok"])
+        self.assertEqual(doc_res["intent"], "skill_executed")
+        self.assertIn("IPv4/DNS Hygiene", doc_res["execution"]["output"])
+
+        c2_res = ai.handle_request("/c2 elevated laptop-tier0-sandbox")
+        self.assertTrue(c2_res["ok"])
+        self.assertEqual(c2_res["intent"], "approval_required")
+        self.assertEqual(c2_res["approval"]["skill_id"], "c2_set_posture")
+
+        # Mock Cloud Gemini response proposing a privileged skill -> STILL gated behind Approval Card!
+        fake_cloud_body = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "intent": "run_skill",
+                                            "skill_id": "clam_scan_path",
+                                            "params": {"path": "/var/tmp"},
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, n=-1):
+                return fake_cloud_body
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            cloud_res = ai.handle_request("please scan temporary files with cloud reasoning")
+        self.assertTrue(cloud_res["ok"])
+        self.assertEqual(cloud_res["provider"], "cloud_gemini:gemini-3.1-flash-lite")
+        self.assertEqual(cloud_res["intent"], "approval_required")
+        self.assertEqual(cloud_res["approval"]["params"]["path"], "/var/tmp")
+
+        # Clear key cleanly
+        cleared = key_store.clear_key()
+        self.assertFalse(cleared["configured"])
+
+
+if __name__ == "__main__":
+    unittest.main()

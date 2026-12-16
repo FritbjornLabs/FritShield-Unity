@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="unity-token" content="__UNITY_TOKEN__">
+  <title>FritShield Unity (Experimental) — Zero-CLI Stage &amp; Control Center</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="dot"></div>
+      <div>
+        <h1>FritShield Unity <span class="pill pill-gold">EXPERIMENTAL</span> <span id="role-pill" class="pill pill-emerald">HOST EDITION</span></h1>
+        <div class="sub">Zero-CLI Stage &amp; Control Center &bull; Hub-and-Spoke Fleet &bull; Pull-Only Boundary &bull; <span id="sandbox-pill">SANDBOX MODE</span></div>
+      </div>
+    </div>
+    <div class="top-controls">
+      <div id="role-switcher" class="role-switch">
+        <button id="btn-role-host" class="btn btn-sm active" type="button">Host Package</button>
+        <button id="btn-role-node" class="btn btn-sm" type="button">Node Package</button>
+      </div>
+      <label class="engine-picker" title="Select AI planning engine (all engines obey the exact same allowlist and 1-click approval guardrails)">
+        <span>AI Engine:</span>
+        <select id="sel-ai-provider">
+          <option value="deterministic">Deterministic ($0 / 0MB)</option>
+          <option value="local_ollama">Local Ollama (Private $0)</option>
+          <option value="cloud_gemini">Cloud AI (BYOK Gemini)</option>
+          <option value="hybrid_auto">Hybrid Auto (Local &rarr; Cloud)</option>
+        </select>
+      </label>
+      <span id="ledger-pill" class="pill pill-cyan">Ledger: --</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- Embedded CLI-in-UI Stage & Unified AI Bar -->
+    <section class="panel stage-panel">
+      <div class="panel-head">
+        <div>
+          <h2>Unity Command Stage &amp; AI Console (Zero Terminal Windows)</h2>
+          <span class="muted">Talk in plain English, refine your GenUI layout, or run embedded CLI slash commands (<code>/help</code>, <code>/skills</code>, <code>/doctor</code>, <code>/fleet</code>, <code>/scan /tmp</code>, <code>/c2 attest *</code>)</span>
+        </div>
+        <button id="btn-clear-stage" class="btn btn-ghost btn-sm" type="button">Clear Stage</button>
+      </div>
+      <form id="ai-form" class="ai-input-row">
+        <input id="ai-prompt" type="text" placeholder="Type a request or /command (e.g. '/doctor', 'add usbguard to dashboard', 'scan /tmp', 'enforce ELEVATED posture on laptop-tier0-sandbox')..." autocomplete="off">
+        <button class="btn btn-primary" type="submit">Execute on Stage</button>
+      </form>
+      <div id="quick-chips" class="chips"></div>
+      <div id="stage-transcript" class="stage-transcript"></div>
+    </section>
+
+    <!-- 1-Click Approval Cards -->
+    <section id="approvals-section" class="panel approval-panel hidden">
+      <div class="panel-head">
+        <h2>Operator Approval Required</h2>
+        <span class="pill pill-gold">Tiered Guardrail &bull; Zero-Shell Allowlist</span>
+      </div>
+      <div id="approvals-list" class="approvals-grid"></div>
+    </section>
+
+    <!-- Dynamic 12-Column Action-Bound GenUI Workspace -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="genui-title">Unity Command Center</h2>
+          <span id="genui-desc" class="muted">12-column action-bound GenUI workspace</span>
+        </div>
+        <div class="btn-row">
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="command_center" type="button">Command Center</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="incident_response" type="button">Incident Response</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="fleet_c2" type="button">Fleet &amp; C2</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="ai_lab" type="button">AI &amp; WebShield</button>
+          <button class="btn btn-ghost btn-sm preset-btn" data-preset="minimal_tier0" type="button">Minimal Tier-0</button>
+        </div>
+      </div>
+      <div id="genui-grid" class="genui-grid"></div>
+    </section>
+
+    <!-- Self-Ordering Dual-Package Setup Pipeline -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2 id="pipeline-title">Self-Ordering Setup Pipeline</h2>
+          <span class="muted" id="pipeline-subtitle">Zero-CLI visual deployment stages</span>
+        </div>
+        <div class="btn-row">
+          <button id="btn-stage-next" class="btn btn-emerald btn-sm" type="button">Run Next Stage</button>
+          <button id="btn-stage-reset" class="btn btn-ghost btn-sm" type="button">Reset Sandbox Pipeline</button>
+        </div>
+      </div>
+      <div class="progress-bar"><div id="pipeline-fill" class="progress-fill" style="width:0%"></div></div>
+      <div id="pipeline-stages" class="stage-grid"></div>
+    </section>
+
+    <!-- Full Role-Scoped Governed CLI Skillset Catalog -->
+    <section class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Governed CLI Skillset (<span id="skill-count">0</span> Role-Scoped Skills)</h2>
+          <span class="muted">Every skill runs inside the HUD Stage &bull; Host-only skills never appear on Node packages</span>
+        </div>
+      </div>
+      <div id="skills-grid" class="skills-grid"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
