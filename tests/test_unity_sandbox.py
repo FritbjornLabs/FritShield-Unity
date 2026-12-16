@@ -548,6 +548,75 @@ class TestUnitySandbox(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_live_mode_bridge_adapters_and_coinstall_script(self) -> None:
+        import os
+
+        # Write a synthetic live sentinel-console-bridge snapshot to verify live-mode reading
+        snap_path = self.root / "bridge_snapshot.json"
+        snap_path.write_text(
+            json.dumps(
+                {
+                    "collected_at": 1700000000.0,
+                    "bridge_version": "1.0",
+                    "status": {"service_active": True, "vault_snapshot_count": 15, "pending_advice_count": 1},
+                    "advice": [{"index": 0, "risk": "low", "anomaly": "LIVE_BRIDGE_TEST_EVENT"}],
+                    "ledger": {"valid": True, "entries": 42},
+                    "knowledge_gaps": {"daemon_unresolved_gaps": 2, "daemon_resolved_gaps": 9},
+                }
+            ),
+            encoding="utf-8",
+        )
+        live_exec = SkillExecutor(
+            role="host",
+            audit_ledger=self.ledger,
+            sandbox_mode=False,
+            hive_bus=self.bus,
+            bridge_snapshot_path=str(snap_path),
+        )
+        st = live_exec.request_skill("sentinel_status")
+        self.assertTrue(st["ok"])
+        st_json = json.loads(st["output"])
+        self.assertEqual(st_json["source"], "live_bridge")
+        self.assertEqual(st_json["status"]["vault_snapshot_count"], 15)
+
+        adv = live_exec.request_skill("sentinel_advice")
+        adv_json = json.loads(adv["output"])
+        self.assertEqual(adv_json["source"], "live_bridge")
+        self.assertEqual(adv_json["pending"][0]["anomaly"], "LIVE_BRIDGE_TEST_EVENT")
+
+        led = live_exec.request_skill("verify_ledger")
+        led_json = json.loads(led["output"])
+        self.assertEqual(led_json["source"], "live_bridge+unity")
+        self.assertEqual(led_json["host_forensic_ledger"]["entries"], 42)
+
+        gaps = live_exec.request_skill("inspect_knowledge_gaps")
+        gaps_json = json.loads(gaps["output"])
+        self.assertEqual(gaps_json["daemon_unresolved_gaps"], 2)
+
+        # Verify install.sh runs cleanly into an isolated HOME without requiring root or a systemd user bus
+        fake_home = self.root / "fake_home"
+        fake_home.mkdir()
+        env = dict(os.environ)
+        env["HOME"] = str(fake_home)
+        env["XDG_RUNTIME_DIR"] = str(self.root / "no_runtime_dir")
+        repo_root = Path(__file__).resolve().parent.parent
+        proc = subprocess.run(
+            ["bash", str(repo_root / "install.sh"), "--role", "node"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue((fake_home / ".local/bin/fritshield-unity-hud").is_file())
+        self.assertTrue((fake_home / ".local/bin/fritshield-unity-ui").is_file())
+        unit_file = fake_home / ".config/systemd/user/fritshield-unity-hud.service"
+        self.assertTrue(unit_file.is_file())
+        unit_text = unit_file.read_text(encoding="utf-8")
+        self.assertIn("--role node", unit_text)
+        self.assertIn("--host 127.0.0.1 --port 8797 --live", unit_text)
+        self.assertTrue((fake_home / ".local/share/applications/fritshield-unity.desktop").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

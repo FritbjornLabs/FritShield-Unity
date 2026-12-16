@@ -1254,6 +1254,14 @@
     const rolePill = document.getElementById("role-pill");
     rolePill.textContent = currentState.role === "host" ? "HOST EDITION" : "NODE EDITION";
     rolePill.className = `pill ${currentState.role === "host" ? "pill-emerald" : "pill-cyan"}`;
+    const sandboxPill = document.getElementById("sandbox-pill");
+    if (sandboxPill) {
+      sandboxPill.textContent = currentState.sandbox_mode ? "SANDBOX MODE" : "LIVE MODE";
+    }
+    const roleSwitcher = document.getElementById("role-switcher");
+    if (roleSwitcher) {
+      roleSwitcher.classList.toggle("hidden", !currentState.sandbox_mode);
+    }
     document.getElementById("btn-role-host").classList.toggle("active", currentState.role === "host");
     document.getElementById("btn-role-node").classList.toggle("active", currentState.role === "node");
     document.getElementById("sel-ai-provider").value = currentState.ai_engine?.provider || "deterministic";

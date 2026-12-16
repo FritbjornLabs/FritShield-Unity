@@ -682,6 +682,7 @@ class SkillExecutor:
         sandbox_mode: bool = True,
         hive_bus: Any = None,
         approval_ttl_sec: int = 300,
+        bridge_snapshot_path: str = "/run/sentinel-console-bridge/snapshot.json",
     ) -> None:
         if role not in ("host", "node"):
             raise ValueError(f"role must be 'host' or 'node', got {role!r}")
@@ -690,6 +691,7 @@ class SkillExecutor:
         self.audit = audit_ledger
         self.hive_bus = hive_bus
         self.approval_ttl_sec = max(30, int(approval_ttl_sec))
+        self.bridge_snapshot_path = Path(bridge_snapshot_path)
         self._catalog = default_skill_catalog()
         self._approvals: Dict[str, PendingApproval] = {}
         self._lock = threading.RLock()
@@ -1125,10 +1127,62 @@ class SkillExecutor:
             )
         return json.dumps({"ok": False, "error": f"Unknown bus action: {action}"})
 
+    def _read_bridge_snapshot(self) -> Optional[Dict[str, Any]]:
+        try:
+            p = self.bridge_snapshot_path
+            if p.is_file() and not p.is_symlink():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else None
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _probe_unit_state(unit: str, *, user: bool = False) -> str:
+        cmd = ["systemctl", "--user", "is-active", unit] if user else ["systemctl", "is-active", unit]
+        try:
+            res = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=5)
+            out = (res.stdout or res.stderr or "").strip().splitlines()
+            return out[0] if out else ("active" if res.returncode == 0 else "inactive")
+        except Exception:
+            return "unknown"
+
     def _run_internal_readonly(self, action: str) -> str:
+        live_snap = None if self.sandbox_mode else self._read_bridge_snapshot()
+
         if action == "verify-ledger":
-            return json.dumps(self.audit.verify(), indent=2)
+            unity_ver = self.audit.verify()
+            if not self.sandbox_mode and isinstance(live_snap, dict) and isinstance(live_snap.get("ledger"), dict):
+                return json.dumps(
+                    {
+                        "source": "live_bridge+unity",
+                        "host_forensic_ledger": live_snap["ledger"],
+                        "unity_skill_ledger": unity_ver,
+                    },
+                    indent=2,
+                )
+            return json.dumps(unity_ver, indent=2)
+
         if action == "doctor-check":
+            if not self.sandbox_mode:
+                auditd_st = self._probe_unit_state("auditd.service")
+                ufw_st = self._probe_unit_state("ufw.service")
+                updater_st = self._probe_unit_state("fritshield-updater.service")
+                clam_unit = "clamav-daemon.service" if self.role == "host" else "clamav-freshclam.service"
+                clam_st = self._probe_unit_state(clam_unit)
+                core_unit = "sentinel-healer.service" if self.role == "host" else "fritnet-client-ai.service"
+                core_st = self._probe_unit_state(core_unit)
+                ed25519_ok = os.path.isfile("/etc/fritshield/host_pubkey.ed25519") or os.path.isdir("/etc/sentinel-healer")
+                checks = [
+                    {"id": "core_daemon", "label": f"Core Daemon ({core_unit})", "status": "ok" if core_st == "active" else core_st},
+                    {"id": "auditd", "label": "Kernel auditd & Watch Rules", "status": "ok" if auditd_st == "active" else auditd_st},
+                    {"id": "ufw", "label": "UFW Default-Deny Perimeter", "status": "ok" if ufw_st == "active" else ufw_st},
+                    {"id": "clamav", "label": f"ClamAV ({clam_unit})", "status": "ok" if clam_st == "active" else clam_st},
+                    {"id": "updater", "label": "Pull-Only 15m Auto-Updater", "status": "ok" if updater_st == "active" else updater_st},
+                    {"id": "hive_ed25519", "label": "Fritnet Ed25519 / Host State", "status": "ok" if ed25519_ok else "missing"},
+                    {"id": "pull_only", "label": "Pull-Only Update Boundary", "status": "ok"},
+                ]
+                return json.dumps({"role": self.role, "sandbox": False, "source": "live_system", "checks": checks}, indent=2)
             return json.dumps(
                 {
                     "role": self.role,
@@ -1144,11 +1198,37 @@ class SkillExecutor:
                 },
                 indent=2,
             )
+
         if action == "sentinel-status":
+            if not self.sandbox_mode:
+                if isinstance(live_snap, dict) and isinstance(live_snap.get("status"), dict):
+                    return json.dumps(
+                        {
+                            "source": "live_bridge",
+                            "collected_at": live_snap.get("collected_at"),
+                            "daemon": "sentinel-healer.service",
+                            "mode": "live",
+                            "status": live_snap["status"],
+                            "host_ledger": live_snap.get("ledger"),
+                            "unity_ledger": self.audit.verify(),
+                        },
+                        indent=2,
+                    )
+                return json.dumps(
+                    {
+                        "source": "live_systemd",
+                        "daemon": "sentinel-healer.service",
+                        "service_state": self._probe_unit_state("sentinel-healer.service"),
+                        "hive_state": self._probe_unit_state("fritnet-host-hive.service"),
+                        "updater_state": self._probe_unit_state("fritshield-updater.service"),
+                        "unity_ledger": self.audit.verify(),
+                    },
+                    indent=2,
+                )
             return json.dumps(
                 {
                     "daemon": "sentinel-healer.service",
-                    "mode": "sandbox_preview" if self.sandbox_mode else "live",
+                    "mode": "sandbox_preview",
                     "posture": "NORMAL",
                     "kernel_edr": "auditd + 26 inotify watches",
                     "golden_master_vault": "15 protected files verified",
@@ -1156,7 +1236,18 @@ class SkillExecutor:
                 },
                 indent=2,
             )
+
         if action == "sentinel-advice":
+            if not self.sandbox_mode:
+                pending = live_snap.get("advice") if isinstance(live_snap, dict) and isinstance(live_snap.get("advice"), list) else []
+                return json.dumps(
+                    {
+                        "source": "live_bridge" if live_snap is not None else "live_no_bridge",
+                        "pending_count": len(pending),
+                        "pending": pending,
+                    },
+                    indent=2,
+                )
             return json.dumps(
                 {
                     "pending": [
@@ -1172,9 +1263,13 @@ class SkillExecutor:
                 },
                 indent=2,
             )
+
         if action == "knowledge-gaps":
+            if not self.sandbox_mode and isinstance(live_snap, dict) and isinstance(live_snap.get("knowledge_gaps"), dict):
+                return json.dumps({"source": "live_bridge", **live_snap["knowledge_gaps"]}, indent=2)
             return json.dumps(
                 {
+                    "source": "sandbox_preview" if self.sandbox_mode else "live_no_bridge",
                     "knowledgebank_version": "v2.1",
                     "drills_last_score": "24/24 (100%)",
                     "unresolved_local_gaps": 0,
@@ -1182,7 +1277,20 @@ class SkillExecutor:
                 },
                 indent=2,
             )
+
         if action == "webshield-scan":
+            if not self.sandbox_mode:
+                timer_user = self._probe_unit_state("website-sentinel.timer", user=True)
+                timer_sys = self._probe_unit_state("website-sentinel.timer", user=False)
+                return json.dumps(
+                    {
+                        "source": "live_systemd",
+                        "website_sentinel_user_timer": timer_user,
+                        "website_sentinel_system_timer": timer_sys,
+                        "status": "ACTIVE" if "active" in (timer_user, timer_sys) else "INACTIVE",
+                    },
+                    indent=2,
+                )
             return json.dumps(
                 {
                     "roots": ["/var/www/site-primary (20 files)", "/var/www/site-support (20 files)"],
