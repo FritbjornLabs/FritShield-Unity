@@ -39,6 +39,7 @@ from .cli_engine import UnityCLIEngine
 from .genui_engine import ALLOWED_COMPONENT_KINDS, WorkspaceStore
 from .hive_bus import HubAndSpokeHiveBus
 from .orchestrator import UnityOrchestrator
+from .telemetry import UnityTelemetryCollector
 from .skillset import (
     ALLOWED_NODE_C2_ACTIONS,
     ALLOWED_POSTURES,
@@ -79,6 +80,7 @@ class UnityRuntime:
         self.workspaces = WorkspaceStore(self.state_dir / "saved_workspaces.json")
         self.hive_bus = HubAndSpokeHiveBus(sandbox_mode=self.sandbox_mode)
         self.orchestrator = UnityOrchestrator(role=role, sandbox_mode=self.sandbox_mode)
+        self.telemetry = UnityTelemetryCollector(role=role, sandbox_mode=self.sandbox_mode)
         self.executor = SkillExecutor(
             role=role,
             audit_ledger=self.audit,
@@ -176,6 +178,7 @@ class UnityRuntime:
         with self._lock:
             self.executor.set_role(role)
             self.orchestrator.set_role(role)
+            self.telemetry.set_role(role)
             self._undo_stack.clear()
             self._redo_stack.clear()
             self.active_blueprint = copy.deepcopy(
@@ -214,6 +217,7 @@ class UnityRuntime:
                 "allowed_c2_actions": list(ALLOWED_NODE_C2_ACTIONS),
                 "cli_prompt": self.cli_engine.prompt_label(),
                 "cli_history": list(self.cli_engine.history[-30:]),
+                "telemetry": self.telemetry.get_snapshot(),
                 "stage_transcript": list(reversed(self.stage_transcript[-20:])),
             }
 
@@ -317,6 +321,9 @@ def create_unity_server(
                 return
             if path == "/api/v1/state":
                 self._send_json(HTTPStatus.OK, rt.get_state())
+                return
+            if path == "/api/v1/telemetry":
+                self._send_json(HTTPStatus.OK, {"ok": True, "telemetry": rt.telemetry.get_snapshot()})
                 return
             if path == "/api/v1/cli/knowledge":
                 self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
@@ -539,6 +546,7 @@ def main() -> int:
         cloud_model=args.cloud_model,
     )
     httpd, _ = create_unity_server(host=args.host, port=args.port, runtime=rt)
+    rt.telemetry.start()
     url = f"http://{args.host}:{httpd.server_address[1]}/"
     print(f"[fritshield-unity] HUD listening on {url} (role={args.role}, sandbox={not args.live}, engine={rt.ai_router.provider})", flush=True)
     if args.open_browser:
@@ -548,6 +556,7 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        rt.telemetry.stop()
         httpd.server_close()
     return 0
 

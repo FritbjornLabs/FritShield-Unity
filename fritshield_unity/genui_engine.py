@@ -79,7 +79,7 @@ ALLOWED_COMPONENT_KINDS: Set[str] = {
 }
 
 ALLOWED_TONES: Set[str] = {"emerald", "cyan", "gold", "red", "muted", "primary"}
-ALLOWED_CHART_TYPES: Set[str] = {"bar", "horizontal_bar", "donut"}
+ALLOWED_CHART_TYPES: Set[str] = {"bar", "horizontal_bar", "donut", "sparkline"}
 ALLOWED_FIELD_TYPES: Set[str] = {"text", "number", "select", "checkbox"}
 ALLOWED_OPTION_SOURCES: Set[str] = {
     "$fleet_nodes",
@@ -98,6 +98,10 @@ ALLOWED_TABLE_SOURCES: Set[str] = {
     "approvals",
     "pipeline.stages",
     "fleet.recent_messages",
+    "telemetry.top_processes",
+    "telemetry.services",
+    "telemetry.journal_events",
+    "telemetry.live_advice",
     "static",
 }
 ALLOWED_LOG_SOURCES: Set[str] = {
@@ -105,6 +109,7 @@ ALLOWED_LOG_SOURCES: Set[str] = {
     "fleet.recent_messages",
     "stage_transcript",
     "cli_history",
+    "telemetry.journal_events",
 }
 
 FORBIDDEN_GENUI_TOKENS = (
@@ -892,6 +897,107 @@ def synthesize_genui_blueprint(
                     _composed_panel(
                         "Live Hub-and-Spoke Pairing Bus",
                         [{"kind": "log_stream", "source": "fleet.recent_messages", "limit": 8}],
+                        col_span=12,
+                    ),
+                ],
+            },
+            allowed_skill_ids=allowed_ids,
+        )
+
+    # 2b. Live System Monitor (CPU/RAM/GPU Sparklines, Top Processes, Live Services & Journald)
+    if any(tok in low for tok in ("system monitor", "live monitor", "vitals", "sparkline", "cpu", "gpu", "top process", "journal", "live telemetry")):
+        return validate_genui_blueprint(
+            {
+                "name": f"Live System & Security Monitor ({role.upper()})",
+                "description": "Real-time CPU/RAM/Disk/GPU sparklines, top processes, live systemd unit states & journald security stream.",
+                "rationale": "Synthesized a full live observability dashboard powered by Unity's pure-Python telemetry collector.",
+                "suggested_followups": ["add a service restart form", "add an audit log table", "switch to command_center"],
+                "widgets": [
+                    _composed_panel(
+                        "Live System Vitals",
+                        [
+                            {
+                                "kind": "kpi_strip",
+                                "items": [
+                                    {"label": "CPU Load", "bind": "telemetry.cpu_pct", "suffix": "%", "tone": "cyan"},
+                                    {"label": "RAM Used", "bind": "telemetry.memory.percent", "suffix": "%", "tone": "emerald"},
+                                    {"label": "Root Disk", "bind": "telemetry.disk.percent", "suffix": "%", "tone": "gold"},
+                                    {"label": "Net RX", "bind": "telemetry.network.rx_kbs", "suffix": " KB/s", "tone": "primary"},
+                                ],
+                            },
+                            {
+                                "kind": "bar_meter",
+                                "meters": [
+                                    {"label": "CPU Utilization", "bind": "telemetry.cpu_pct", "max": 100, "unit": "%", "tone": "cyan"},
+                                    {"label": "Memory Utilization", "bind": "telemetry.memory.percent", "max": 100, "unit": "%", "tone": "emerald"},
+                                    {"label": "Root Filesystem", "bind": "telemetry.disk.percent", "max": 100, "unit": "%", "tone": "gold"},
+                                ],
+                            },
+                        ],
+                        col_span=6,
+                    ),
+                    _composed_panel(
+                        "Real-Time Sparklines (2m Rolling)",
+                        [
+                            {"kind": "mini_chart", "chart_type": "sparkline", "title": "CPU % Trend", "source": "cpu_history"},
+                            {"kind": "mini_chart", "chart_type": "sparkline", "title": "Memory % Trend", "source": "mem_history"},
+                        ],
+                        col_span=6,
+                    ),
+                    _composed_panel(
+                        "Top Running Processes",
+                        [
+                            {
+                                "kind": "data_table",
+                                "source": "telemetry.top_processes",
+                                "searchable": True,
+                                "limit": 8,
+                                "columns": [
+                                    {"key": "pid", "label": "PID"},
+                                    {"key": "command", "label": "Process"},
+                                    {"key": "user", "label": "User"},
+                                    {"key": "cpu_pct", "label": "CPU %", "badge": True},
+                                    {"key": "mem_pct", "label": "MEM %"},
+                                ],
+                            }
+                        ],
+                        col_span=6,
+                    ),
+                    _composed_panel(
+                        "Live Systemd Security Units",
+                        [
+                            {
+                                "kind": "data_table",
+                                "source": "telemetry.services",
+                                "searchable": True,
+                                "limit": 10,
+                                "columns": [
+                                    {"key": "unit", "label": "Unit"},
+                                    {"key": "active_state", "label": "State", "badge": True},
+                                    {"key": "sub_state", "label": "Sub"},
+                                    {"key": "pid", "label": "PID"},
+                                ],
+                                "row_actions": [
+                                    {"type": "cli", "label": "Logs", "tone": "cyan", "command": "logs {unit} 15"},
+                                ],
+                            }
+                        ],
+                        col_span=6,
+                    ),
+                    _composed_panel(
+                        "Live Journald Security Activity Feed",
+                        [
+                            {"kind": "log_stream", "source": "telemetry.journal_events", "limit": 12, "title": "Filtered FritShield + Ollama Journald Stream"},
+                            {
+                                "kind": "cli_snippet",
+                                "title": "Observability CLI Shortcuts",
+                                "commands": [
+                                    {"label": "vitals", "command": "vitals"},
+                                    {"label": "logs 20", "command": "logs 20"},
+                                    {"label": "logs | grep -i warn", "command": "logs | grep -i warn"},
+                                ],
+                            },
+                        ],
                         col_span=12,
                     ),
                 ],
@@ -1715,15 +1821,15 @@ def genui_schema_prompt_hint() -> str:
         "Allowed component kinds:\n"
         "- kpi_strip: {kind:'kpi_strip', items:[{label, value|bind, tone}]}\n"
         "- bar_meter: {kind:'bar_meter', meters:[{label, value|bind, max, unit, tone}]}\n"
-        "- mini_chart: {kind:'mini_chart', chart_type:'bar|horizontal_bar|donut', title, source:'fleet_attestation|skills_by_risk|skills_by_category|static', series:[{label,value,tone}]}\n"
-        "- data_table: {kind:'data_table', source:'fleet.nodes|skills|audit_recent|approvals|pipeline.stages|fleet.recent_messages|static', searchable:true, columns:[{key,label,badge}], row_actions:[{type:'skill|cli',label,tone,skill_id,command,param_map}]}\n"
+        "- mini_chart: {kind:'mini_chart', chart_type:'bar|horizontal_bar|donut|sparkline', title, source:'fleet_attestation|skills_by_risk|skills_by_category|cpu_history|mem_history|gpu_history|static', series:[{label,value,tone}]}\n"
+        "- data_table: {kind:'data_table', source:'fleet.nodes|skills|audit_recent|approvals|pipeline.stages|fleet.recent_messages|telemetry.top_processes|telemetry.services|telemetry.journal_events|telemetry.live_advice|static', searchable:true, columns:[{key,label,badge}], row_actions:[{type:'skill|cli',label,tone,skill_id,command,param_map}]}\n"
         "- action_form: {kind:'action_form', title, skill_id, submit_label, submit_tone, fields:[{name,label,type:'text|number|select|checkbox',default,options_source:'$fleet_nodes|$fleet_nodes_with_all|$allowed_services|$allowed_scan_roots|$postures|$c2_actions'}]}\n"
         "- action_bar: {kind:'action_bar', actions:[{type:'skill|cli|preset|genui', label, tone, skill_id, params, command, preset, prompt}]}\n"
         "- kv_list: {kind:'kv_list', rows:[{key, value|bind, badge, tone}]}\n"
         "- callout: {kind:'callout', tone, title, text}\n"
         "- stepper: {kind:'stepper', steps:[{title, detail, action}]}\n"
         "- tabs: {kind:'tabs', tabs:[{label, components:[...]}]}\n"
-        "- log_stream: {kind:'log_stream', source:'audit_recent|fleet.recent_messages|stage_transcript|cli_history', limit:8}\n"
+        "- log_stream: {kind:'log_stream', source:'audit_recent|fleet.recent_messages|stage_transcript|cli_history|telemetry.journal_events', limit:8}\n"
         "- cli_snippet: {kind:'cli_snippet', title, commands:[{label, command}]}\n"
         "Allowed tones: emerald, cyan, gold, red, muted, primary.\n"
     )

@@ -617,6 +617,55 @@ class TestUnitySandbox(unittest.TestCase):
         self.assertIn("--host 127.0.0.1 --port 8797 --live", unit_text)
         self.assertTrue((fake_home / ".local/share/applications/fritshield-unity.desktop").is_file())
 
+    def test_live_telemetry_collector_sparklines_cli_vitals_and_http_endpoint(self) -> None:
+        rt = UnityRuntime(role="host", state_dir=self.root / "tel_state", sandbox_mode=True)
+        # Take two samples so rolling history builds cleanly
+        s1 = rt.telemetry.sample_once(include_slow=True)
+        s2 = rt.telemetry.sample_once(include_slow=False)
+        self.assertIn("cpu_pct", s1)
+        self.assertIn("memory", s2)
+        self.assertIn("disk", s2)
+        self.assertGreaterEqual(len(s2["history"]), 2)
+
+        # CLI `vitals` and `logs` + `explain telemetry`
+        vit = rt.cli_engine.execute("vitals")
+        self.assertTrue(vit["ok"])
+        self.assertIn("LIVE TELEMETRY", vit["output"])
+        self.assertIn("Memory", vit["output"])
+
+        man_tel = rt.cli_engine.execute("explain telemetry")
+        self.assertTrue(man_tel["ok"])
+        self.assertIn("journald", man_tel["output"].lower())
+
+        # GenUI v2 synthesizes live system monitor with sparklines & top processes
+        mon = rt.cli_engine.execute("ui build live system monitor with CPU sparklines and journal")
+        self.assertTrue(mon["ok"])
+        self.assertEqual(mon["intent"], "genui")
+        bp = mon["blueprint"]
+        all_comps = [c for w in bp["widgets"] if w["type"] == "composed" for c in w.get("components", [])]
+        self.assertTrue(any(c["kind"] == "mini_chart" and c["chart_type"] == "sparkline" for c in all_comps))
+        self.assertTrue(any(c["kind"] == "data_table" and c["source"] == "telemetry.top_processes" for c in all_comps))
+        self.assertTrue(any(c["kind"] == "log_stream" and c["source"] == "telemetry.journal_events" for c in all_comps))
+
+        # HTTP GET /api/v1/telemetry returns live snapshot
+        srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/v1/telemetry", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(data["ok"])
+            self.assertIn("memory", data["telemetry"])
+            self.assertIn("services", data["telemetry"])
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

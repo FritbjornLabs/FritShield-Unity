@@ -64,6 +64,8 @@
           <button class="cli-pill" data-cli-run="skills" type="button">skills</button>
           <button class="cli-pill" data-cli-run="approvals" type="button">approvals</button>
           <button class="cli-pill" data-cli-run="doctor" type="button">doctor</button>
+          <button class="cli-pill" data-cli-run="vitals" type="button">vitals</button>
+          <button class="cli-pill" data-cli-run="logs 15" type="button">logs 15</button>
           <button class="cli-pill" data-cli-run="fleet status" type="button">fleet status</button>
           <button class="cli-pill" data-cli-run="audit tail 10" type="button">audit tail 10</button>
         </div>
@@ -92,6 +94,18 @@
   </section>
 
   <main class="shell">
+    <!-- Live 2.5s Telemetry Vitals Bar (CPU, RAM, Disk, GPU, Net, Ollama, Bridge) -->
+    <section id="live-vitals-bar" class="vitals-bar" aria-label="Live System Telemetry">
+      <div class="vital-item"><span class="muted">CPU</span><strong id="v-cpu">--%</strong></div>
+      <div class="vital-item"><span class="muted">RAM</span><strong id="v-ram">--%</strong></div>
+      <div class="vital-item"><span class="muted">DISK</span><strong id="v-disk">--%</strong></div>
+      <div class="vital-item hidden" id="v-gpu-wrap"><span class="muted">GPU</span><strong id="v-gpu">--%</strong></div>
+      <div class="vital-item"><span class="muted">NET</span><strong id="v-net">--</strong></div>
+      <div class="vital-item"><span class="muted">OLLAMA</span><span id="v-ollama" class="pill pill-muted">--</span></div>
+      <div class="vital-item"><span class="muted">BRIDGE</span><span id="v-bridge" class="pill pill-muted">--</span></div>
+      <button id="btn-spawn-monitor" class="btn btn-ghost btn-xs" type="button" title="Generate Live System Monitor Workspace">Live Monitor UI</button>
+    </section>
+
     <!-- 1-Click Approval Cards (Always surfaces at top when pending) -->
     <section id="approvals-section" class="panel approval-panel hidden">
       <div class="panel-head">

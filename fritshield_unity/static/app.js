@@ -55,6 +55,11 @@
       if (cur == null) return "";
       if (p === "length" && Array.isArray(cur)) {
         cur = cur.length;
+      } else if (comp.source === "telemetry.journal_events") {
+        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
+          left: `[${ev.unit}] ${ev.message}`,
+          right: String(ev.severity || "info").toUpperCase(),
+        }));
       } else {
         cur = cur[p];
       }
@@ -303,13 +308,62 @@
         .slice(0, 7)
         .map(([k, v], i) => ({ label: k, value: v, tone: tones[i % tones.length] }));
     }
+    if (comp.source === "cpu_history") {
+      return (state.telemetry?.history || []).map((pt, i) => ({
+        label: String(i),
+        value: Number(pt.cpu_pct || 0),
+        tone: "cyan",
+      }));
+    }
+    if (comp.source === "mem_history") {
+      return (state.telemetry?.history || []).map((pt, i) => ({
+        label: String(i),
+        value: Number(pt.mem_pct || 0),
+        tone: "emerald",
+      }));
+    }
+    if (comp.source === "gpu_history") {
+      return (state.telemetry?.history || [])
+        .filter((pt) => pt.gpu_pct != null)
+        .map((pt, i) => ({
+          label: String(i),
+          value: Number(pt.gpu_pct || 0),
+          tone: "gold",
+        }));
+    }
     return comp.series || [];
   }
 
   function renderSvgChart(comp, state) {
     const series = resolveChartSeries(comp, state);
-    if (!series.length) return '<div class="muted">No chart data available.</div>';
+    if (!series.length) return '<div class="muted">Collecting live samples...</div>';
     const maxVal = Math.max(1, ...series.map((s) => Number(s.value) || 0));
+
+    if (comp.chart_type === "sparkline") {
+      const w = 320;
+      const h = 76;
+      const pad = 6;
+      const ceiling = Math.max(100, maxVal);
+      const pts = series.map((s, idx) => {
+        const x = series.length === 1 ? w / 2 : pad + (idx / (series.length - 1)) * (w - pad * 2);
+        const y = h - pad - (Math.max(0, Number(s.value || 0)) / ceiling) * (h - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+      const color = TONE_COLORS[series[series.length - 1]?.tone] || TONE_COLORS.cyan;
+      const latest = series[series.length - 1]?.value ?? 0;
+      const areaPts = `${pad},${h - pad} ${pts.join(" ")} ${w - pad},${h - pad}`;
+      return `
+        <div class="g-chart-box">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.35rem;">
+            <span class="g-chart-title" style="margin:0;">${esc(comp.title || "Live Trend")}</span>
+            <strong style="color:${color};font-family:var(--mono);font-size:0.84rem;">${esc(latest)}%</strong>
+          </div>
+          <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:76px;" aria-label="${esc(comp.title || "Sparkline")}">
+            <polygon points="${areaPts}" fill="${color}" fill-opacity="0.14" />
+            <polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.join(" ")}" />
+          </svg>
+        </div>`;
+    }
 
     if (comp.chart_type === "donut") {
       const total = Math.max(1, series.reduce((acc, s) => acc + Math.max(0, Number(s.value) || 0), 0));
@@ -389,6 +443,10 @@
     else if (comp.source === "approvals") rows = state.approvals || [];
     else if (comp.source === "pipeline.stages") rows = state.pipeline?.stages || [];
     else if (comp.source === "fleet.recent_messages") rows = state.fleet?.recent_messages || [];
+    else if (comp.source === "telemetry.top_processes") rows = state.telemetry?.top_processes || [];
+    else if (comp.source === "telemetry.services") rows = state.telemetry?.services || [];
+    else if (comp.source === "telemetry.journal_events") rows = state.telemetry?.journal_events || [];
+    else if (comp.source === "telemetry.live_advice") rows = state.telemetry?.live_advice || [];
     else rows = comp.rows || [];
 
     if (comp.filter_key && comp.filter_value) {
@@ -624,6 +682,11 @@
           left: `$ ${c.command}`,
           right: c.ok ? "OK" : "ERR",
         }));
+      } else if (comp.source === "telemetry.journal_events") {
+        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
+          left: `[${ev.unit}] ${ev.message}`,
+          right: String(ev.severity || "info").toUpperCase(),
+        }));
       } else {
         entries = (state.stage_transcript || []).slice(0, comp.limit || 8).map((t) => ({
           left: `${t.input} -> ${t.reply}`,
@@ -694,12 +757,34 @@
         </div>`;
     }
     if (w.type === "system_gauges") {
+      const tel = state.telemetry || {};
+      const mem = tel.memory || {};
+      const disk = tel.disk || {};
+      const gpu = tel.gpu;
       return `
         <div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>CPU Load</span><strong>${esc(tel.cpu_pct ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-cyan" style="width:${Math.min(100, Number(tel.cpu_pct || 0))}%"></div></div>
+          </div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>Memory (${esc(Math.round(mem.used_mb || 0))}/${esc(Math.round(mem.total_mb || 0))} MB)</span><strong>${esc(mem.percent ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-emerald" style="width:${Math.min(100, Number(mem.percent || 0))}%"></div></div>
+          </div>
+          <div class="g-meter-row">
+            <div class="g-meter-meta"><span>Disk / (${esc(disk.used_gb ?? 0)}/${esc(disk.total_gb ?? 0)} GB)</span><strong>${esc(disk.percent ?? 0)}%</strong></div>
+            <div class="g-meter-track"><div class="g-meter-fill tone-gold" style="width:${Math.min(100, Number(disk.percent || 0))}%"></div></div>
+          </div>
+          ${
+            gpu
+              ? `<div class="g-meter-row">
+                  <div class="g-meter-meta"><span>GPU (${esc(gpu.temp_c)}&deg;C)</span><strong>${esc(gpu.utilization_pct)}%</strong></div>
+                  <div class="g-meter-track"><div class="g-meter-fill tone-cyan" style="width:${Math.min(100, Number(gpu.utilization_pct || 0))}%"></div></div>
+                </div>`
+              : ""
+          }
           <div class="node-row"><span>Active AI Engine</span><span class="pill pill-cyan">${esc(eng.provider)}</span></div>
-          <div class="node-row"><span>Pending Approvals</span><strong>${state.approvals.length}</strong></div>
-          <div class="node-row"><span>Audit Entries</span><strong>${state.audit_verify.entries}</strong></div>
-          <div class="node-row"><span>Paired Nodes</span><strong>${state.fleet.node_count}</strong></div>
+          <div class="node-row"><span>Pending Approvals / Paired Nodes</span><strong>${state.approvals.length} / ${state.fleet.node_count}</strong></div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
           <button class="btn btn-sm" data-quick-skill="disk_usage" type="button">Disk Usage</button>
@@ -725,6 +810,36 @@
     }
     if (w.type === "advice_queue") {
       if (!isHost) return '<div class="muted">AI Advice Triage is Host-only. Nodes forward ambiguous anomalies to the Host Hub.</div>';
+      const liveItems = state.telemetry?.live_advice || [];
+      if (!state.sandbox_mode) {
+        if (!liveItems.length) {
+          return `
+            <div class="muted">No pending Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
+            <div class="btn-row" style="margin-top:0.45rem;">
+              <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
+            </div>`;
+        }
+        const first = liveItems[0];
+        const idx = first.index ?? 0;
+        return `
+          <div>
+            ${liveItems
+              .slice(0, 3)
+              .map(
+                (it, i) => `
+              <div class="node-row">
+                <span>#${esc(it.index ?? i)} ${esc(it.anomaly || it.title || it.code || "Pending Advice")}</span>
+                <span class="pill pill-gold">${esc(it.risk || "review")}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+          <div class="btn-row" style="margin-top:0.45rem;">
+            <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
+            <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
+            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>
+          </div>`;
+      }
       return `
         <div>
           <div class="node-row"><span>#0 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
@@ -852,6 +967,16 @@
       return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
     }
     if (w.type === "service_matrix") {
+      const svcs = state.telemetry?.services || [];
+      if (svcs.length) {
+        return `<div>${svcs
+          .map((s) => {
+            const st = String(s.active_state || "unknown");
+            const pill = st === "active" ? "pill-emerald" : st === "failed" ? "pill-red" : "pill-muted";
+            return `<div class="node-row"><code>${esc(s.unit)}</code><span class="pill ${pill}">${esc(st)}${s.pid ? ` (${esc(s.pid)})` : ""}</span></div>`;
+          })
+          .join("")}</div>`;
+      }
       const units = state.allowed_services || [];
       return `<div>${units.map((u) => `<div class="node-row"><code>${esc(u)}</code><span class="pill pill-emerald">managed</span></div>`).join("")}</div>`;
     }
@@ -898,6 +1023,7 @@
     // Generative idea chips
     const ideaChips = state.role === "host"
       ? [
+          "build a live system monitor with CPU, RAM sparklines & journal",
           "build an all-in-one tabbed admin cockpit",
           "build a containment war room for laptop-tier0-sandbox",
           "build a service manager with restart form",
@@ -905,6 +1031,7 @@
           "build a USB & malware triage station with charts and audit table",
         ]
       : [
+          "build a live system monitor with CPU, RAM sparklines & journal",
           "build an all-in-one tabbed admin cockpit",
           "build a service manager with restart form",
           "build an interactive workstation onboarding wizard",
@@ -1249,8 +1376,63 @@
     await refreshState();
   }
 
+  function renderVitalsBar(tel) {
+    if (!tel) return;
+    const mem = tel.memory || {};
+    const disk = tel.disk || {};
+    const net = tel.network || {};
+    const gpu = tel.gpu;
+    const oll = tel.ollama || {};
+    const elCpu = document.getElementById("v-cpu");
+    if (elCpu) elCpu.textContent = `${tel.cpu_pct ?? 0}%${tel.cpu_temp_c != null ? ` (${tel.cpu_temp_c}°C)` : ""}`;
+    const elRam = document.getElementById("v-ram");
+    if (elRam) elRam.textContent = `${mem.percent ?? 0}% (${Math.round(mem.used_mb || 0)}M)`;
+    const elDisk = document.getElementById("v-disk");
+    if (elDisk) elDisk.textContent = `${disk.percent ?? 0}%`;
+    const elNet = document.getElementById("v-net");
+    if (elNet) elNet.textContent = `↓${net.rx_kbs ?? 0} ↑${net.tx_kbs ?? 0} KB/s`;
+    const gpuWrap = document.getElementById("v-gpu-wrap");
+    if (gpuWrap) {
+      gpuWrap.classList.toggle("hidden", !gpu);
+      if (gpu) {
+        document.getElementById("v-gpu").textContent = `${gpu.utilization_pct}% (${gpu.temp_c}°C)`;
+      }
+    }
+    const elOll = document.getElementById("v-ollama");
+    if (elOll) {
+      elOll.textContent = oll.reachable ? `ONLINE (${(oll.models || []).length})` : "OFFLINE";
+      elOll.className = `pill ${oll.reachable ? "pill-emerald" : "pill-muted"}`;
+    }
+    const elBr = document.getElementById("v-bridge");
+    if (elBr) {
+      elBr.textContent = tel.bridge_connected ? "LIVE" : "STANDALONE";
+      elBr.className = `pill ${tel.bridge_connected ? "pill-emerald" : "pill-cyan"}`;
+    }
+  }
+
+  async function pollTelemetryQuietly() {
+    try {
+      const res = await apiGet("/api/v1/telemetry");
+      if (res && res.ok && res.telemetry) {
+        renderVitalsBar(res.telemetry);
+        if (currentState) {
+          currentState.telemetry = res.telemetry;
+          // Refresh GenUI grid cleanly only when user isn't typing inside a widget form/search
+          const activeTag = document.activeElement?.tagName?.toLowerCase() || "";
+          const insideGrid = Boolean(document.activeElement?.closest?.("#genui-grid"));
+          if (!insideGrid || (activeTag !== "input" && activeTag !== "select" && activeTag !== "textarea")) {
+            renderGenUI(currentState);
+          }
+        }
+      }
+    } catch (_e) {
+      // Ignore transient poll errors
+    }
+  }
+
   async function refreshState() {
     currentState = await apiGet("/api/v1/state");
+    renderVitalsBar(currentState.telemetry);
     const rolePill = document.getElementById("role-pill");
     rolePill.textContent = currentState.role === "host" ? "HOST EDITION" : "NODE EDITION";
     rolePill.className = `pill ${currentState.role === "host" ? "pill-emerald" : "pill-cyan"}`;
@@ -1501,5 +1683,10 @@
     if (currentState) renderSkills(currentState.skills);
   });
 
+  document.getElementById("btn-spawn-monitor")?.addEventListener("click", () => {
+    composeGenUI("build a live system monitor with CPU, RAM sparklines & journal", "generate");
+  });
+
   refreshState();
+  setInterval(pollTelemetryQuietly, 2500);
 })();

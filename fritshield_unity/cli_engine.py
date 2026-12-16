@@ -252,6 +252,18 @@ PROGRAM_KNOWLEDGE: Dict[str, Dict[str, Any]] = {
         "commands": ["service status", "service restart auditd.service", "service pause", "service resume"],
         "skills": ["service_status", "restart_sentinel_service", "pause_monitoring", "resume_monitoring"],
     },
+    "telemetry": {
+        "title": "Live Host/Node Telemetry & Journald Activity Feed",
+        "summary": "Real-time CPU, RAM, Disk, GPU, top processes, systemd states & filtered journald events.",
+        "details": (
+            "Unity's pure-Python telemetry collector samples CPU %, memory/swap, disk & I/O, LAN RX/TX,\n"
+            "optional NVIDIA GPU utilization/VRAM/temp, top processes, live systemd unit states, and\n"
+            "filtered journald events for role-scoped security units — zero external pip dependencies.\n"
+            "Inspect live right in the CLI via `vitals`, `top`, `logs [unit] [n]`, or `ui build live system monitor`."
+        ),
+        "commands": ["vitals", "top", "logs 15", "ui build live system monitor"],
+        "skills": ["system_health", "disk_usage", "service_status"],
+    },
 }
 
 
@@ -341,6 +353,10 @@ COMMAND_SPEC: Dict[str, Dict[str, Any]] = {
     "approve": {"category": "Guardrails", "synopsis": "approve <approval_id|all>", "desc": "Approve and execute a pending mutating/privileged skill right from CLI."},
     "reject": {"category": "Guardrails", "synopsis": "reject <approval_id|all>", "desc": "Reject a pending approval request without executing."},
     "status": {"category": "Diagnostics", "synopsis": "status", "desc": "Run Host Sentinel Healer status (Host) or System Health (Node)."},
+    "vitals": {"category": "Diagnostics", "synopsis": "vitals", "desc": "Show live CPU, RAM, Disk, Temp, GPU, Net I/O & top processes snapshot."},
+    "top": {"category": "Diagnostics", "synopsis": "top", "desc": "Alias for `vitals` — show live host telemetry and top CPU processes."},
+    "logs": {"category": "Diagnostics", "synopsis": "logs [unit] [n]", "desc": "Show recent filtered journald security activity events (supports pipes!)."},
+    "journal": {"category": "Diagnostics", "synopsis": "journal [unit] [n]", "desc": "Alias for `logs` — tail filtered FritShield & Ollama journald logs."},
     "health": {"category": "Diagnostics", "synopsis": "health", "desc": "Inspect host uptime, CPU load, and memory."},
     "disk": {"category": "Diagnostics", "synopsis": "disk", "desc": "Check local filesystem disk usage."},
     "network": {"category": "Network", "synopsis": "network", "desc": "Inspect LAN interfaces & addresses."},
@@ -753,6 +769,9 @@ class UnityCLIEngine:
                 "audit": {"verify": st["audit_verify"], "recent": st["audit_recent"][:10]},
                 "ai": st["ai_engine"],
                 "services": list(ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE),
+                "telemetry": st.get("telemetry"),
+                "journal": (st.get("telemetry") or {}).get("journal_events", []),
+                "advice": (st.get("telemetry") or {}).get("live_advice", []),
                 "env": {"role": role, "sandbox": st["sandbox_mode"], "scan_roots": list(ALLOWED_SCAN_ROOTS)},
             }
             if target not in mapping:
@@ -861,6 +880,61 @@ class UnityCLIEngine:
         # --- Direct Domain Admin Commands ---
         if cmd == "status":
             return self._run_skill_for_cli("sentinel_status" if role == "host" else "system_health", {}, raw_line=raw_line)
+        if cmd in ("vitals", "top"):
+            tel = self.rt.telemetry.sample_once(include_slow=True)
+            mem = tel.get("memory") or {}
+            disk = tel.get("disk") or {}
+            net = tel.get("network") or {}
+            gpu = tel.get("gpu")
+            lines = [
+                f"LIVE TELEMETRY ({role.upper()} | uptime={int(tel.get('uptime_sec', 0))}s | bridge={'CONNECTED' if tel.get('bridge_connected') else 'standalone'})",
+                f"  CPU     : {tel.get('cpu_pct', 0)}%  load={tel.get('load_avg')}  temp={tel.get('cpu_temp_c') if tel.get('cpu_temp_c') is not None else 'n/a'}°C",
+                f"  Memory  : {mem.get('used_mb', 0):.0f} / {mem.get('total_mb', 0):.0f} MB ({mem.get('percent', 0)}%)  swap={mem.get('swap_percent', 0)}%",
+                f"  Disk /  : {disk.get('used_gb', 0)} / {disk.get('total_gb', 0)} GB ({disk.get('percent', 0)}%)  io R={disk.get('read_mbs', 0)} W={disk.get('write_mbs', 0)} MB/s",
+                f"  Network : RX={net.get('rx_kbs', 0)} KB/s  TX={net.get('tx_kbs', 0)} KB/s",
+            ]
+            if gpu:
+                lines.append(
+                    f"  GPU     : {gpu.get('name')}  util={gpu.get('utilization_pct')}%  VRAM={gpu.get('memory_used_mb'):.0f}/{gpu.get('memory_total_mb'):.0f} MB ({gpu.get('memory_pct')}%)  temp={gpu.get('temp_c')}°C"
+                )
+            oll = tel.get("ollama") or {}
+            lines.append(
+                f"  Ollama  : {'ONLINE' if oll.get('reachable') else 'offline'}  installed={len(oll.get('models') or [])}  loaded={', '.join(oll.get('running') or ['none'])}"
+            )
+            procs = tel.get("top_processes") or []
+            if procs:
+                lines.append("")
+                lines.append("TOP PROCESSES (by CPU%):")
+                for p in procs[:8]:
+                    lines.append(f"  PID {p['pid']:6d}  {p['cpu_pct']:5.1f}% CPU  {p['mem_pct']:4.1f}% MEM  {p['user']:10s}  {p['command']}")
+            return {
+                "ok": True,
+                "reply": f"CPU {tel.get('cpu_pct', 0)}% | RAM {mem.get('percent', 0)}% | Disk {disk.get('percent', 0)}%",
+                "output": "\n".join(lines),
+                "suggested_commands": ["ui build live system monitor", "logs 15", "service status"],
+            }
+        if cmd in ("logs", "journal"):
+            unit_arg: Optional[str] = None
+            limit = 20
+            for a in args:
+                if a.isdigit():
+                    limit = max(1, min(60, int(a)))
+                else:
+                    unit_arg = a
+            events = self.rt.telemetry.get_journal(unit=unit_arg, limit=limit)
+            if not events:
+                return {
+                    "ok": True,
+                    "reply": f"No recent journald events{' for ' + unit_arg if unit_arg else ''}.",
+                    "output": "(no matching journald entries available in this environment)",
+                }
+            lines = [f"[{e['severity'].upper():5}] {e['unit']:28}  {e['message']}" for e in events]
+            return {
+                "ok": True,
+                "reply": f"Showing {len(events)} recent journald event(s){' for ' + unit_arg if unit_arg else ''}.",
+                "output": "\n".join(lines),
+                "suggested_commands": ["logs | grep -i warn", "logs | grep -i alert", "ui build live system monitor"],
+            }
         if cmd == "health":
             return self._run_skill_for_cli("system_health", {}, raw_line=raw_line)
         if cmd == "disk":
@@ -1462,7 +1536,9 @@ class UnityCLIEngine:
 
         # 2. Subcommand & dynamic runtime value completion
         sub_map: Dict[str, List[Tuple[str, str]]] = {
-            "inspect": [(k, f"Inspect {k}") for k in ("state", "fleet", "skills", "approvals", "pipeline", "blueprint", "audit", "ai", "services", "env")],
+            "inspect": [(k, f"Inspect {k}") for k in ("state", "telemetry", "journal", "advice", "fleet", "skills", "approvals", "pipeline", "blueprint", "audit", "ai", "services", "env")],
+            "logs": [(u, f"Tail journald for {u}") for u in (ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE)],
+            "journal": [(u, f"Tail journald for {u}") for u in (ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE)],
             "doctor": [("check", "Non-destructive health check"), ("fix", "Auto-fix all (Host pkexec)")],
             "usb": [("list", "List connected USB devices"), ("allow", "Allow USB device ID"), ("block", "Block USB device ID")],
             "service": [("status", "Inspect managed units"), ("restart", "Restart allowlisted service"), ("pause", "Pause monitoring (Game Mode)"), ("resume", "Resume monitoring")],
