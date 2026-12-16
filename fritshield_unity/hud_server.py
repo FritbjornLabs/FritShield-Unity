@@ -1,10 +1,12 @@
 """
-Strictly Loopback Zero-CLI Unity HUD HTTP Server (v0.2).
+Strictly Loopback Zero-CLI Unity HUD HTTP Server (v0.3).
 
-The HUD is the central stage, control center, and embedded governed CLI-in-UI:
+The HUD is the central stage, full-fledged program-aware CLI dropdown, and true Composable
+Generative UI (GenUI v2) runtime:
 - 4 selectable AI engines: Deterministic, Local Ollama, Cloud Gemini (BYOK 0600), Hybrid Auto
-- Embedded CLI-in-UI slash commands + natural language + live stage transcript
-- 14 action-bound GenUI widgets + conversational refinement + Incident Response preset
+- Top-bar Program-Aware CLI Dropdown (`/api/v1/cli/exec`, `/api/v1/cli/complete`, `/api/v1/cli/knowledge`)
+  with tab completion, pipes, man pages, live Q&A, approval triage, and runbooks
+- True Composable GenUI v2 Synthesizer (`/api/v1/genui/compose`, undo/redo, saved workspaces, raw JSON editor)
 - 1-click Approval Cards for mutating/privileged skills
 - Strictly loopback binding, ephemeral `X-Unity-Token` CSRF defense, pull-only boundary
 """
@@ -12,6 +14,7 @@ The HUD is the central stage, control center, and embedded governed CLI-in-UI:
 from __future__ import annotations
 
 import argparse
+import copy
 import hmac
 import json
 import os
@@ -22,7 +25,7 @@ import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from . import __version__
@@ -32,9 +35,20 @@ from .ai_router import (
     UnityAIRouter,
     validate_genui_blueprint,
 )
+from .cli_engine import UnityCLIEngine
+from .genui_engine import ALLOWED_COMPONENT_KINDS, WorkspaceStore
 from .hive_bus import HubAndSpokeHiveBus
 from .orchestrator import UnityOrchestrator
-from .skillset import SkillExecutor, SkillSecurityError, UnityAuditLedger
+from .skillset import (
+    ALLOWED_NODE_C2_ACTIONS,
+    ALLOWED_POSTURES,
+    ALLOWED_RESTART_SERVICES_HOST,
+    ALLOWED_RESTART_SERVICES_NODE,
+    ALLOWED_SCAN_ROOTS,
+    SkillExecutor,
+    SkillSecurityError,
+    UnityAuditLedger,
+)
 
 ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -62,6 +76,7 @@ class UnityRuntime:
         self.token = secrets.token_hex(32)
         self.audit = UnityAuditLedger(self.state_dir / "unity_audit.jsonl")
         self.cloud_keys = CloudKeyStore(self.state_dir / "cloud_gemini.key")
+        self.workspaces = WorkspaceStore(self.state_dir / "saved_workspaces.json")
         self.hive_bus = HubAndSpokeHiveBus(sandbox_mode=self.sandbox_mode)
         self.orchestrator = UnityOrchestrator(role=role, sandbox_mode=self.sandbox_mode)
         self.executor = SkillExecutor(
@@ -80,9 +95,12 @@ class UnityRuntime:
             use_ollama=use_ollama,
         )
         self._lock = threading.RLock()
-        self.active_blueprint: Dict[str, Any] = dict(
+        self.active_blueprint: Dict[str, Any] = copy.deepcopy(
             DEFAULT_GENUI_PRESETS["minimal_tier0" if role == "node" else "command_center"]
         )
+        self._undo_stack: List[Dict[str, Any]] = []
+        self._redo_stack: List[Dict[str, Any]] = []
+        self.cli_engine = UnityCLIEngine(self)
         self.stage_transcript: List[Dict[str, Any]] = [
             {
                 "id": "boot-0",
@@ -92,12 +110,40 @@ class UnityRuntime:
                 "intent": "chat",
                 "reply": (
                     f"FritShield Unity {__version__} Stage online ({role.upper()} package, "
-                    f"sandbox={self.sandbox_mode}). Type natural language or /help for embedded CLI commands."
+                    f"sandbox={self.sandbox_mode}). Compose custom UIs in the GenUI Studio or open the top-bar CLI Console dropdown (Ctrl+`)."
                 ),
                 "output": "",
             }
         ]
         self.audit.append("unity_hud_started", {"role": role, "sandbox_mode": self.sandbox_mode, "version": __version__})
+
+    def apply_blueprint(self, blueprint: Dict[str, Any], *, source: str = "genui") -> Dict[str, Any]:
+        allowed_ids = {s["id"] for s in self.executor.list_skills()}
+        clean = validate_genui_blueprint(blueprint, allowed_skill_ids=allowed_ids)
+        with self._lock:
+            self._undo_stack.append(copy.deepcopy(self.active_blueprint))
+            if len(self._undo_stack) > 25:
+                self._undo_stack = self._undo_stack[-25:]
+            self._redo_stack.clear()
+            self.active_blueprint = clean
+        self.audit.append("genui_blueprint_applied", {"name": clean["name"], "widgets": len(clean["widgets"]), "source": source})
+        return clean
+
+    def undo_blueprint(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if not self._undo_stack:
+                return None
+            self._redo_stack.append(copy.deepcopy(self.active_blueprint))
+            self.active_blueprint = self._undo_stack.pop()
+            return copy.deepcopy(self.active_blueprint)
+
+    def redo_blueprint(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if not self._redo_stack:
+                return None
+            self._undo_stack.append(copy.deepcopy(self.active_blueprint))
+            self.active_blueprint = self._redo_stack.pop()
+            return copy.deepcopy(self.active_blueprint)
 
     def record_stage_entry(self, *, user_input: str, res: Dict[str, Any]) -> None:
         raw_out = ""
@@ -130,7 +176,9 @@ class UnityRuntime:
         with self._lock:
             self.executor.set_role(role)
             self.orchestrator.set_role(role)
-            self.active_blueprint = dict(
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self.active_blueprint = copy.deepcopy(
                 DEFAULT_GENUI_PRESETS["minimal_tier0" if role == "node" else "command_center"]
             )
         self.audit.append("sandbox_role_switched", {"role": role})
@@ -138,10 +186,11 @@ class UnityRuntime:
 
     def get_state(self) -> Dict[str, Any]:
         with self._lock:
+            role = self.executor.role
             return {
                 "version": __version__,
-                "role": self.executor.role,
-                "package_name": f"fritshield-unity-{self.executor.role}",
+                "role": role,
+                "package_name": f"fritshield-unity-{role}",
                 "sandbox_mode": self.sandbox_mode,
                 "pull_only_boundary": True,
                 "topology": "hub_and_spoke",
@@ -155,6 +204,16 @@ class UnityRuntime:
                 "audit_recent": self.audit.recent(25),
                 "blueprint": self.active_blueprint,
                 "presets": list(DEFAULT_GENUI_PRESETS.keys()),
+                "can_undo": bool(self._undo_stack),
+                "can_redo": bool(self._redo_stack),
+                "saved_workspaces": self.workspaces.list_workspaces(),
+                "genui_primitives": sorted(ALLOWED_COMPONENT_KINDS),
+                "allowed_services": list(ALLOWED_RESTART_SERVICES_HOST if role == "host" else ALLOWED_RESTART_SERVICES_NODE),
+                "allowed_scan_roots": list(ALLOWED_SCAN_ROOTS),
+                "allowed_postures": list(ALLOWED_POSTURES),
+                "allowed_c2_actions": list(ALLOWED_NODE_C2_ACTIONS),
+                "cli_prompt": self.cli_engine.prompt_label(),
+                "cli_history": list(self.cli_engine.history[-30:]),
                 "stage_transcript": list(reversed(self.stage_transcript[-20:])),
             }
 
@@ -170,7 +229,7 @@ def create_unity_server(
     rt = runtime or UnityRuntime()
 
     class UnityRequestHandler(BaseHTTPRequestHandler):
-        server_version = "FritShieldUnityHUD/0.2"
+        server_version = "FritShieldUnityHUD/0.3"
 
         def log_message(self, fmt: str, *args: Any) -> None:
             return
@@ -220,7 +279,7 @@ def create_unity_server(
 
         def _read_json_body(self) -> Dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
-            if length < 0 or length > 65536:
+            if length < 0 or length > 131072:
                 raise ValueError("Request body too large.")
             if length == 0:
                 return {}
@@ -259,6 +318,9 @@ def create_unity_server(
             if path == "/api/v1/state":
                 self._send_json(HTTPStatus.OK, rt.get_state())
                 return
+            if path == "/api/v1/cli/knowledge":
+                self._send_json(HTTPStatus.OK, {"ok": True, **rt.cli_engine.get_knowledge_index()})
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
         def do_DELETE(self) -> None:
@@ -270,6 +332,11 @@ def create_unity_server(
                 status = rt.cloud_keys.clear_key()
                 rt.audit.append("cloud_key_cleared", {"role": rt.executor.role})
                 self._send_json(HTTPStatus.OK, {"ok": True, "cloud_key": status})
+                return
+            if path.startswith("/api/v1/genui/workspaces/"):
+                wid = path.split("/api/v1/genui/workspaces/", 1)[1].strip("/")
+                deleted = rt.workspaces.delete_workspace(wid)
+                self._send_json(HTTPStatus.OK if deleted else HTTPStatus.NOT_FOUND, {"ok": deleted, "id": wid})
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
 
@@ -289,10 +356,82 @@ def create_unity_server(
                         current_blueprint=rt.active_blueprint,
                     )
                     if res.get("intent") == "genui" and res.get("blueprint"):
-                        with rt._lock:
-                            rt.active_blueprint = res["blueprint"]
+                        rt.apply_blueprint(res["blueprint"], source="ai_ask")
                     rt.record_stage_entry(user_input=prompt_str, res=res)
                     self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    return
+
+                # --- Program-Aware CLI Dropdown APIs ---
+                if path == "/api/v1/cli/exec":
+                    cmd_line = str(body.get("command") or "")
+                    res = rt.cli_engine.execute(cmd_line)
+                    if cmd_line.strip() and res.get("intent") != "clear_cli":
+                        rt.record_stage_entry(user_input=f"$ {cmd_line}", res=res)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/v1/cli/complete":
+                    partial = str(body.get("input") or "")
+                    self._send_json(HTTPStatus.OK, rt.cli_engine.complete(partial))
+                    return
+
+                # --- Composable GenUI v2 APIs ---
+                if path == "/api/v1/genui/compose":
+                    prompt_str = str(body.get("prompt") or "")
+                    mode = str(body.get("mode") or "generate").strip().lower()
+                    if mode not in ("generate", "refine"):
+                        mode = "generate"
+                    res = rt.ai_router.compose_genui(
+                        prompt_str,
+                        mode=mode,
+                        provider_override=body.get("provider"),
+                        current_blueprint=rt.active_blueprint,
+                    )
+                    if res.get("ok") and res.get("blueprint"):
+                        rt.apply_blueprint(res["blueprint"], source=f"genui_{mode}")
+                    rt.record_stage_entry(user_input=f"[genui:{mode}] {prompt_str}", res=res)
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST, res)
+                    return
+
+                if path == "/api/v1/genui/undo":
+                    bp = rt.undo_blueprint()
+                    self._send_json(HTTPStatus.OK, {"ok": bp is not None, "blueprint": bp or rt.active_blueprint})
+                    return
+
+                if path == "/api/v1/genui/redo":
+                    bp = rt.redo_blueprint()
+                    self._send_json(HTTPStatus.OK, {"ok": bp is not None, "blueprint": bp or rt.active_blueprint})
+                    return
+
+                if path == "/api/v1/genui/blueprint":
+                    raw_bp = body.get("blueprint")
+                    if not isinstance(raw_bp, dict):
+                        raise ValueError("Provide a valid 'blueprint' JSON object.")
+                    bp = rt.apply_blueprint(raw_bp, source="inspector_edit")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "blueprint": bp})
+                    return
+
+                if path == "/api/v1/genui/workspaces/save":
+                    name = str(body.get("name") or "")
+                    allowed_ids = {s["id"] for s in rt.executor.list_skills()}
+                    saved = rt.workspaces.save_workspace(
+                        name,
+                        body.get("blueprint") if isinstance(body.get("blueprint"), dict) else rt.active_blueprint,
+                        role=rt.executor.role,
+                        allowed_skill_ids=allowed_ids,
+                    )
+                    rt.audit.append("genui_workspace_saved", {"id": saved["id"], "name": saved["name"]})
+                    self._send_json(HTTPStatus.OK, {"ok": True, "workspace": saved})
+                    return
+
+                if path == "/api/v1/genui/workspaces/load":
+                    wid = str(body.get("id") or "")
+                    rec = rt.workspaces.get_workspace(wid)
+                    if not rec:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"Workspace '{wid}' not found."})
+                        return
+                    bp = rt.apply_blueprint(rec["blueprint"], source=f"workspace:{wid}")
+                    self._send_json(HTTPStatus.OK, {"ok": True, "workspace": rec, "blueprint": bp})
                     return
 
                 if path == "/api/v1/ai/engine":
@@ -344,13 +483,11 @@ def create_unity_server(
                 if path == "/api/v1/genui/preset":
                     preset = str(body.get("preset") or "")
                     if preset in DEFAULT_GENUI_PRESETS:
-                        bp = dict(DEFAULT_GENUI_PRESETS[preset])
+                        bp = rt.apply_blueprint(DEFAULT_GENUI_PRESETS[preset], source=f"preset:{preset}")
                     elif isinstance(body.get("blueprint"), dict):
-                        bp = validate_genui_blueprint(body["blueprint"])
+                        bp = rt.apply_blueprint(body["blueprint"], source="custom_blueprint")
                     else:
                         raise ValueError("Provide a valid 'preset' name or 'blueprint' object.")
-                    with rt._lock:
-                        rt.active_blueprint = bp
                     self._send_json(HTTPStatus.OK, {"ok": True, "blueprint": bp})
                     return
 

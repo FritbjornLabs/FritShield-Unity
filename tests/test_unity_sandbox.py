@@ -306,6 +306,248 @@ class TestUnitySandbox(unittest.TestCase):
         cleared = key_store.clear_key()
         self.assertFalse(cleared["configured"])
 
+    def test_program_aware_cli_knowledge_pipes_autocomplete_and_approvals(self) -> None:
+        rt = UnityRuntime(role="host", state_dir=self.root / "cli_state", sandbox_mode=True)
+        cli = rt.cli_engine
+
+        # Program knowledge: man, explain, apropos, live-state ask
+        man_c2 = cli.execute("man c2")
+        self.assertTrue(man_c2["ok"])
+        self.assertIn("ed25519", man_c2["output"].lower())
+
+        man_skill = cli.execute("man doctor_check")
+        self.assertTrue(man_skill["ok"])
+        self.assertIn("READ_ONLY", man_skill["output"])
+
+        ask_nodes = cli.execute("ask which nodes are currently paired?")
+        self.assertTrue(ask_nodes["ok"])
+        self.assertIn("laptop-tier0-sandbox", ask_nodes["output"])
+
+        ask_svcs = cli.execute("ask what services can I restart?")
+        self.assertTrue(ask_svcs["ok"])
+        self.assertIn("sentinel-healer.service", ask_svcs["output"])
+
+        apropos = cli.execute("apropos usbguard")
+        self.assertTrue(apropos["ok"])
+        self.assertIn("usbguard", apropos["output"].lower())
+
+        # Safe in-process pipes (zero shell)
+        piped = cli.execute("skills | grep -i host | count")
+        self.assertTrue(piped["ok"])
+        self.assertIn("lines=", piped["output"])
+
+        # Context-aware tab autocomplete
+        comp_c2 = cli.complete("c2 ")
+        vals_c2 = {s["value"] for s in comp_c2["suggestions"]}
+        self.assertIn("attest", vals_c2)
+        self.assertIn("posture", vals_c2)
+
+        comp_svc = cli.complete("service restart au")
+        self.assertTrue(any(s["value"] == "auditd.service" for s in comp_svc["suggestions"]))
+
+        comp_node = cli.complete("fleet query lap")
+        self.assertTrue(any(s["value"] == "laptop-tier0-sandbox" for s in comp_node["suggestions"]))
+
+        # Approval triage directly inside CLI
+        scan_req = cli.execute("scan /tmp")
+        self.assertTrue(scan_req["ok"])
+        self.assertEqual(scan_req["intent"], "approval_required")
+        apr_id = scan_req["approval"]["approval_id"]
+
+        apr_list = cli.execute("approvals")
+        self.assertIn(apr_id, apr_list["output"])
+
+        approved = cli.execute(f"approve {apr_id}")
+        self.assertTrue(approved["ok"])
+        self.assertEqual(approved["intent"], "approval_decided")
+        self.assertIn("SANDBOX DRY-RUN APPROVED", approved["output"])
+
+        # Runbook spawns interactive stepper GenUI workspace
+        rb = cli.execute("runbook incident-containment --spawn-ui")
+        self.assertTrue(rb["ok"])
+        self.assertEqual(rb["intent"], "genui")
+        self.assertEqual(rt.active_blueprint["widgets"][0]["type"], "composed")
+        self.assertTrue(any(c["kind"] == "stepper" for c in rt.active_blueprint["widgets"][0]["components"]))
+
+        # Security guardrails: pull-only & zero-shell enforcement in CLI
+        for bad_cmd in ("git push origin main", "sudo rm -rf /", "bash -c id", "doctor && whoami"):
+            blocked = cli.execute(bad_cmd)
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["intent"], "blocked")
+
+        # Role isolation in CLI: switching to node blocks Host-only C2
+        sw = cli.execute("role node")
+        self.assertTrue(sw["ok"])
+        denied = cli.execute("c2 attest *")
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["intent"], "blocked")
+
+    def test_true_composable_genui_v2_synthesis_refinement_security_and_http_apis(self) -> None:
+        rt = UnityRuntime(role="host", state_dir=self.root / "genui_state", sandbox_mode=True)
+        srv, _ = create_unity_server(host="127.0.0.1", port=0, runtime=rt)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            headers = {
+                "Host": f"127.0.0.1:{port}",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Unity-Token": rt.token,
+            }
+
+            # 1. GET /api/v1/cli/knowledge returns full command/topic/primitive index
+            conn.request("GET", "/api/v1/cli/knowledge", headers={"Host": f"127.0.0.1:{port}"})
+            r_know = conn.getresponse()
+            know_data = json.loads(r_know.read().decode("utf-8"))
+            self.assertEqual(r_know.status, 200)
+            self.assertIn("action_form", know_data["genui_primitives"])
+            self.assertIn("mini_chart", know_data["genui_primitives"])
+
+            # 2. Synthesize a targeted node war room via /api/v1/genui/compose
+            conn.request(
+                "POST",
+                "/api/v1/genui/compose",
+                body=json.dumps({"prompt": "build a containment war room for laptop-tier0-sandbox", "mode": "generate"}),
+                headers=headers,
+            )
+            r_war = conn.getresponse()
+            war_data = json.loads(r_war.read().decode("utf-8"))
+            self.assertEqual(r_war.status, 200)
+            self.assertIn("laptop-tier0-sandbox", war_data["blueprint"]["name"])
+            all_kinds = {
+                c["kind"]
+                for w in war_data["blueprint"]["widgets"]
+                if w["type"] == "composed"
+                for c in w.get("components", [])
+            }
+            self.assertTrue({"callout", "kpi_strip", "action_form", "stepper", "mini_chart"}.issubset(all_kinds))
+
+            # 3. Synthesize a tabbed all-in-one admin cockpit
+            conn.request(
+                "POST",
+                "/api/v1/genui/compose",
+                body=json.dumps({"prompt": "build an all-in-one tabbed admin cockpit", "mode": "generate"}),
+                headers=headers,
+            )
+            r_tab = conn.getresponse()
+            tab_data = json.loads(r_tab.read().decode("utf-8"))
+            self.assertEqual(r_tab.status, 200)
+            tab_kinds = {
+                c["kind"]
+                for w in tab_data["blueprint"]["widgets"]
+                if w["type"] == "composed"
+                for c in w.get("components", [])
+            }
+            self.assertIn("tabs", tab_kinds)
+            self.assertIn("data_table", tab_kinds)
+
+            # 4. Conversational refinement adds a chart & renames workspace
+            conn.request(
+                "POST",
+                "/api/v1/genui/compose",
+                body=json.dumps({"prompt": "add a chart of fleet attestation", "mode": "refine"}),
+                headers=headers,
+            )
+            r_ref = conn.getresponse()
+            ref_data = json.loads(r_ref.read().decode("utf-8"))
+            self.assertEqual(r_ref.status, 200)
+            self.assertGreater(len(ref_data["blueprint"]["widgets"]), len(tab_data["blueprint"]["widgets"]))
+
+            # 5. Undo / Redo works
+            conn.request("POST", "/api/v1/genui/undo", body="{}", headers=headers)
+            r_undo = conn.getresponse()
+            undo_data = json.loads(r_undo.read().decode("utf-8"))
+            self.assertTrue(undo_data["ok"])
+            self.assertEqual(undo_data["blueprint"]["name"], tab_data["blueprint"]["name"])
+
+            conn.request("POST", "/api/v1/genui/redo", body="{}", headers=headers)
+            r_redo = conn.getresponse()
+            redo_data = json.loads(r_redo.read().decode("utf-8"))
+            self.assertTrue(redo_data["ok"])
+            self.assertEqual(redo_data["blueprint"]["name"], ref_data["blueprint"]["name"])
+
+            # 6. Save, Load, and Delete custom workspace
+            conn.request("POST", "/api/v1/genui/workspaces/save", body=json.dumps({"name": "Night Shift Ops"}), headers=headers)
+            r_save = conn.getresponse()
+            save_data = json.loads(r_save.read().decode("utf-8"))
+            self.assertEqual(r_save.status, 200)
+            ws_id = save_data["workspace"]["id"]
+
+            conn.request("POST", "/api/v1/genui/workspaces/load", body=json.dumps({"id": ws_id}), headers=headers)
+            r_load = conn.getresponse()
+            self.assertEqual(r_load.status, 200)
+            r_load.read()
+
+            conn.request("DELETE", f"/api/v1/genui/workspaces/{ws_id}", headers=headers)
+            r_del = conn.getresponse()
+            self.assertEqual(r_del.status, 200)
+            r_del.read()
+
+            # 7. CLI exec + complete over HTTP
+            conn.request("POST", "/api/v1/cli/exec", body=json.dumps({"command": "ui build service manager with restart form"}), headers=headers)
+            r_cli = conn.getresponse()
+            cli_data = json.loads(r_cli.read().decode("utf-8"))
+            self.assertEqual(r_cli.status, 200)
+            self.assertEqual(cli_data["intent"], "genui")
+            self.assertIn("Service Control Center", cli_data["blueprint"]["name"])
+
+            conn.request("POST", "/api/v1/cli/complete", body=json.dumps({"input": "ui "}), headers=headers)
+            r_cmp = conn.getresponse()
+            cmp_data = json.loads(r_cmp.read().decode("utf-8"))
+            self.assertEqual(r_cmp.status, 200)
+            self.assertTrue(any(s["value"] == "build" for s in cmp_data["suggestions"]))
+
+            # 8. Security: XSS payload rejected by raw blueprint editor endpoint
+            xss_bp = {
+                "name": "Evil",
+                "widgets": [
+                    {
+                        "type": "composed",
+                        "title": "Bad",
+                        "col_span": 6,
+                        "components": [{"kind": "callout", "title": "x", "text": "<script>alert(1)</script>"}],
+                    }
+                ],
+            }
+            conn.request("POST", "/api/v1/genui/blueprint", body=json.dumps({"blueprint": xss_bp}), headers=headers)
+            r_xss = conn.getresponse()
+            r_xss.read()
+            self.assertEqual(r_xss.status, 400)
+
+            # 9. Role isolation: Host-only skill actions stripped when validating Node blueprint
+            node_bp = validate_genui_blueprint(
+                {
+                    "name": "Node Test",
+                    "widgets": [
+                        {
+                            "type": "composed",
+                            "title": "Mixed",
+                            "col_span": 6,
+                            "components": [
+                                {
+                                    "kind": "action_bar",
+                                    "actions": [
+                                        {"type": "skill", "label": "Forbidden C2", "skill_id": "c2_set_posture", "params": {"node_id": "*", "posture": "CONTAINMENT"}},
+                                        {"type": "skill", "label": "Allowed Doctor", "skill_id": "doctor_check", "params": {}},
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+                allowed_skill_ids={"doctor_check", "system_health"},
+            )
+            acts = node_bp["widgets"][0]["components"][0]["actions"]
+            self.assertEqual(len(acts), 1)
+            self.assertEqual(acts[0]["skill_id"], "doctor_check")
+
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

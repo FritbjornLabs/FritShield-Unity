@@ -1,16 +1,16 @@
 """
-Unified Local + Optional Cloud BYOK AI Orchestrator & GenUI Engine for FritShield Unity (v0.2).
+Unified Local + Optional Cloud BYOK AI Orchestrator & GenUI Engine for FritShield Unity (v0.3).
 
 Supports 4 selectable engines right inside the HUD:
-- `deterministic` : $0.00 / 0 MB RAM instant skill, slash-command, and GenUI planner
+- `deterministic` : $0.00 / 0 MB RAM instant skill, slash-command, and composable GenUI synthesizer
 - `local_ollama`  : $0.00 / 100% private loopback Ollama (`gemma4-fast` / `gemma4-smart`)
 - `cloud_gemini`  : Opt-in BYOK Cloud Gemini (`gemini-3.1-flash-lite` via Google AI Studio)
 - `hybrid_auto`   : Local Ollama first -> optional Cloud Gemini -> Deterministic fallback
 
 Security invariant:
-Every engine — including Cloud Gemini — produces ONLY structured JSON intents that pass
-through the exact same `SkillExecutor` allowlist, Pull-Only boundary, GenUI schema validator,
-and 1-click HUD Approval Card guardrail. Neither Local nor Cloud AI can execute arbitrary shell.
+Every engine — including Cloud Gemini — produces ONLY structured JSON intents or
+composable GenUI v2 blueprints that pass through the exact same `SkillExecutor` allowlist,
+role isolation, Pull-Only boundary, GenUI schema validator, and 1-click HUD Approval Card guardrail.
 """
 
 from __future__ import annotations
@@ -23,173 +23,20 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .genui_engine import (
+    ALLOWED_COMPONENT_KINDS,
+    ALLOWED_WIDGET_TYPES,
+    DEFAULT_GENUI_PRESETS,
+    WIDGET_KEYWORDS,
+    genui_schema_prompt_hint,
+    refine_blueprint_conversationally,
+    synthesize_genui_blueprint,
+    validate_genui_blueprint,
+)
 from .hive_bus import HubAndSpokeHiveBus
 from .skillset import ALLOWED_NODE_C2_ACTIONS, ALLOWED_POSTURES, SkillExecutor, SkillSecurityError
 
 VALID_PROVIDERS = ("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto")
-
-ALLOWED_WIDGET_TYPES = {
-    "security_posture",
-    "system_gauges",
-    "advice_queue",
-    "c2_command_panel",
-    "doctor_workbench",
-    "policy_control_center",
-    "usbguard_matrix",
-    "vault_fim_explorer",
-    "quarantine_manager",
-    "webshield_panel",
-    "knowledge_trainer_studio",
-    "fleet_map",
-    "service_matrix",
-    "updater_card",
-    "skill_audit_log",
-}
-
-WIDGET_KEYWORDS = {
-    "advice": ("advice_queue", "AI Advice Triage Queue", 6),
-    "c2": ("c2_command_panel", "Host Ed25519 C2 Console", 6),
-    "doctor": ("doctor_workbench", "Post-Install Doctor", 6),
-    "policy": ("policy_control_center", "Policy, Pause & Cloud AI Config", 6),
-    "pause": ("policy_control_center", "Policy, Pause & Cloud AI Config", 6),
-    "cloud": ("policy_control_center", "Policy, Pause & Cloud AI Config", 6),
-    "usb": ("usbguard_matrix", "USBGuard Device Matrix", 6),
-    "vault": ("vault_fim_explorer", "Golden-Master Vault & FIM", 6),
-    "fim": ("vault_fim_explorer", "Golden-Master Vault & FIM", 6),
-    "quarantine": ("quarantine_manager", "ClamAV & Quarantine Manager", 6),
-    "clam": ("quarantine_manager", "ClamAV & Quarantine Manager", 6),
-    "webshield": ("webshield_panel", "WebShield SFTP Monitor", 6),
-    "website": ("webshield_panel", "WebShield SFTP Monitor", 6),
-    "knowledge": ("knowledge_trainer_studio", "Self-Improving AI & Drills", 6),
-    "drill": ("knowledge_trainer_studio", "Self-Improving AI & Drills", 6),
-    "fleet": ("fleet_map", "Hub-and-Spoke Fleet", 6),
-    "service": ("service_matrix", "Role Services Matrix", 6),
-    "updater": ("updater_card", "Pull-Only Auto-Updater", 4),
-    "audit": ("skill_audit_log", "SHA-256 Skill Audit Trail", 6),
-    "gauge": ("system_gauges", "Live System Telemetry", 4),
-    "posture": ("security_posture", "Security Posture", 4),
-}
-
-DEFAULT_GENUI_PRESETS: Dict[str, Dict[str, Any]] = {
-    "command_center": {
-        "name": "Unity Command Center",
-        "description": "Balanced zero-CLI stage: posture, telemetry, AI advice, fleet hub, doctor & audit trail.",
-        "widgets": [
-            {"id": "w1", "type": "security_posture", "title": "Security Posture", "col_span": 4},
-            {"id": "w2", "type": "system_gauges", "title": "Live Telemetry", "col_span": 4},
-            {"id": "w3", "type": "policy_control_center", "title": "Policy, Pause & AI Engine", "col_span": 4},
-            {"id": "w4", "type": "fleet_map", "title": "Hub-and-Spoke Fleet", "col_span": 6},
-            {"id": "w5", "type": "advice_queue", "title": "AI Advice Triage Queue", "col_span": 6},
-            {"id": "w6", "type": "doctor_workbench", "title": "Post-Install Doctor", "col_span": 6},
-            {"id": "w7", "type": "skill_audit_log", "title": "SHA-256 Skill Audit Trail", "col_span": 6},
-        ],
-    },
-    "incident_response": {
-        "name": "Incident Response & Containment",
-        "description": "Auto-focused workspace for active threats: Ed25519 C2, AI advice, ClamAV quarantine & Vault FIM.",
-        "widgets": [
-            {"id": "w1", "type": "c2_command_panel", "title": "Host Ed25519 C2 Console", "col_span": 6},
-            {"id": "w2", "type": "advice_queue", "title": "AI Advice Triage Queue", "col_span": 6},
-            {"id": "w3", "type": "quarantine_manager", "title": "ClamAV & Quarantine Manager", "col_span": 6},
-            {"id": "w4", "type": "vault_fim_explorer", "title": "Golden-Master Vault & FIM", "col_span": 6},
-            {"id": "w5", "type": "usbguard_matrix", "title": "USBGuard Device Matrix", "col_span": 6},
-            {"id": "w6", "type": "skill_audit_log", "title": "Forensic Audit Chain", "col_span": 6},
-        ],
-    },
-    "fleet_c2": {
-        "name": "Fleet & Hub-and-Spoke C2",
-        "description": "Paired workstations, Ed25519 C2 directives, LAN services, and pull-only updates.",
-        "widgets": [
-            {"id": "w1", "type": "fleet_map", "title": "Paired Workstations & Hub Relay", "col_span": 6},
-            {"id": "w2", "type": "c2_command_panel", "title": "Host Ed25519 C2 Console", "col_span": 6},
-            {"id": "w3", "type": "service_matrix", "title": "Managed Security Daemons", "col_span": 6},
-            {"id": "w4", "type": "updater_card", "title": "Pull-Only 15m Auto-Updater", "col_span": 6},
-        ],
-    },
-    "ai_lab": {
-        "name": "Self-Improving AI & WebShield Studio",
-        "description": "Knowledgebank v2.1 drills, gap escalation, Cloud BYOK controls, and WebShield SFTP monitoring.",
-        "widgets": [
-            {"id": "w1", "type": "knowledge_trainer_studio", "title": "Self-Improving AI & 24 Drills", "col_span": 6},
-            {"id": "w2", "type": "webshield_panel", "title": "WebShield SFTP Monitor", "col_span": 6},
-            {"id": "w3", "type": "policy_control_center", "title": "AI Engine & Alerting Policy", "col_span": 6},
-            {"id": "w4", "type": "vault_fim_explorer", "title": "Vault & Forensic Ledger", "col_span": 6},
-        ],
-    },
-    "minimal_tier0": {
-        "name": "Minimal Tier-0 Workstation",
-        "description": "Lightweight low-CPU Node workspace for 2-core laptops (Host-delegated AI).",
-        "widgets": [
-            {"id": "w1", "type": "security_posture", "title": "Node Attestation", "col_span": 4},
-            {"id": "w2", "type": "updater_card", "title": "15m Pull-Only Updater", "col_span": 4},
-            {"id": "w3", "type": "policy_control_center", "title": "Pause & AI Engine", "col_span": 4},
-            {"id": "w4", "type": "fleet_map", "title": "Host Hub Connection & Pairing", "col_span": 6},
-            {"id": "w5", "type": "quarantine_manager", "title": "ClamAV Quick Scan", "col_span": 6},
-            {"id": "w6", "type": "skill_audit_log", "title": "Recent Actions", "col_span": 12},
-        ],
-    },
-}
-
-
-def validate_genui_blueprint(bp: Dict[str, Any]) -> Dict[str, Any]:
-    name = str(bp.get("name") or "Custom Unity Layout")[:80]
-    desc = str(bp.get("description") or "AI-composed FritShield Unity workspace.")[:220]
-    raw_widgets = bp.get("widgets")
-    if not isinstance(raw_widgets, list) or not raw_widgets:
-        raise ValueError("Blueprint must include a non-empty 'widgets' list.")
-    clean_widgets: List[Dict[str, Any]] = []
-    for idx, w in enumerate(raw_widgets[:10], start=1):
-        if not isinstance(w, dict):
-            continue
-        wtype = str(w.get("type") or "").strip()
-        if wtype not in ALLOWED_WIDGET_TYPES:
-            continue
-        col = max(3, min(12, int(w.get("col_span") or 6)))
-        clean_widgets.append(
-            {
-                "id": f"w{idx}",
-                "type": wtype,
-                "title": str(w.get("title") or wtype.replace("_", " ").title())[:60],
-                "col_span": col,
-            }
-        )
-    if not clean_widgets:
-        raise ValueError("No valid widget types in blueprint.")
-    return {"name": name, "description": desc, "widgets": clean_widgets}
-
-
-def refine_blueprint_conversationally(current_bp: Dict[str, Any], instruction: str) -> Optional[Dict[str, Any]]:
-    """Incrementally add/remove widgets in the active GenUI layout without wiping the user's view."""
-    low = instruction.lower()
-    is_add = any(tok in low for tok in ("add ", "include ", "show me ", "pin "))
-    is_remove = any(tok in low for tok in ("remove ", "hide ", "drop "))
-    if not (is_add or is_remove):
-        return None
-
-    widgets = [dict(w) for w in (current_bp.get("widgets") or [])]
-    changed = False
-    for kw, (wtype, title, span) in WIDGET_KEYWORDS.items():
-        if kw not in low:
-            continue
-        if is_remove:
-            new_w = [w for w in widgets if w.get("type") != wtype]
-            if len(new_w) != len(widgets) and new_w:
-                widgets = new_w
-                changed = True
-        elif is_add:
-            if not any(w.get("type") == wtype for w in widgets):
-                widgets.append({"id": f"w{len(widgets)+1}", "type": wtype, "title": title, "col_span": span})
-                changed = True
-
-    if not changed:
-        return None
-    return validate_genui_blueprint(
-        {
-            "name": f"{current_bp.get('name', 'Unity Layout')} (Refined)",
-            "description": f"Refined via prompt: {instruction[:120]}",
-            "widgets": widgets,
-        }
-    )
 
 
 class CloudKeyStore:
@@ -249,7 +96,7 @@ class UnityAIRouter:
     """
     Routes natural-language prompts and `/slash` CLI-in-UI commands across:
     1. Governed CLI Skillset Execution (tiered auto-run vs 1-click Approval Card)
-    2. Action-Bound GenUI Layout Synthesis & Conversational Refinement
+    2. Composable GenUI v2 Synthesis & Conversational Refinement
     3. Hub-and-Spoke Fleet Communication
     Supporting 4 selectable AI engines (`deterministic`, `local_ollama`, `cloud_gemini`, `hybrid_auto`).
     """
@@ -306,6 +153,79 @@ class UnityAIRouter:
             "ollama_model": self.ollama_model,
             "cloud_model": self.cloud_model,
             "cloud_key": self.cloud_keys.status() if self.cloud_keys else {"configured": False, "source": "none", "fingerprint": None},
+        }
+
+    def _allowed_skill_ids(self) -> set[str]:
+        return {s["id"] for s in self.executor.list_skills()}
+
+    def compose_genui(
+        self,
+        prompt: str,
+        *,
+        mode: str = "generate",
+        provider_override: Optional[str] = None,
+        current_blueprint: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Dedicated GenUI v2 synthesis/refinement entry point (supports all 4 AI engines)."""
+        text = str(prompt or "").strip()
+        if not text:
+            return {"ok": False, "error": "Describe the workspace or refinement you want to generate."}
+
+        active_provider = provider_override if provider_override in VALID_PROVIDERS else self.provider
+        allowed_ids = self._allowed_skill_ids()
+        used_provider = "deterministic_genui"
+        bp: Optional[Dict[str, Any]] = None
+
+        # Try LLM-synthesized composable blueprint when Local Ollama or Cloud Gemini is active
+        llm_prompt = (
+            f"Mode={mode}. Generate a valid GenUI v2 JSON intent `{{\"intent\":\"genui\",\"blueprint\":...}}` "
+            f"for this operator request. Use 'composed' panels with interactive forms, tables, SVG charts, "
+            f"tabs, steppers, and KPI strips whenever appropriate.\n"
+            f"Current blueprint: {json.dumps(current_blueprint)[:1400] if (mode == 'refine' and current_blueprint) else 'none'}\n"
+            f"Request: {text}"
+        )
+        if active_provider in ("local_ollama", "hybrid_auto"):
+            llm_intent = self._try_ollama_plan(llm_prompt)
+            if isinstance(llm_intent, dict) and llm_intent.get("intent") == "genui" and isinstance(llm_intent.get("blueprint"), dict):
+                try:
+                    bp = validate_genui_blueprint(llm_intent["blueprint"], allowed_skill_ids=allowed_ids)
+                    used_provider = f"local_ollama:{self.ollama_model}"
+                except ValueError:
+                    bp = None
+
+        if bp is None and active_provider in ("cloud_gemini", "hybrid_auto"):
+            llm_intent = self._try_cloud_gemini_plan(llm_prompt)
+            if isinstance(llm_intent, dict) and llm_intent.get("intent") == "genui" and isinstance(llm_intent.get("blueprint"), dict):
+                try:
+                    bp = validate_genui_blueprint(llm_intent["blueprint"], allowed_skill_ids=allowed_ids)
+                    used_provider = f"cloud_gemini:{self.cloud_model}"
+                except ValueError:
+                    bp = None
+
+        # Deterministic composable synthesis / refinement fallback
+        if bp is None:
+            if mode == "refine" and current_blueprint is not None:
+                bp = refine_blueprint_conversationally(
+                    current_blueprint,
+                    text,
+                    role=self.executor.role,
+                    allowed_skill_ids=allowed_ids,
+                )
+            if bp is None:
+                bp = synthesize_genui_blueprint(
+                    text,
+                    role=self.executor.role,
+                    fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
+                    skills=self.executor.list_skills(),
+                    current_blueprint=current_blueprint,
+                )
+
+        return {
+            "ok": True,
+            "provider": used_provider,
+            "intent": "genui",
+            "reply": f"Composed '{bp['name']}' workspace with {len(bp['widgets'])} interactive panel(s).",
+            "blueprint": bp,
         }
 
     def handle_request(
@@ -376,7 +296,8 @@ class UnityAIRouter:
                     "Embedded Unity CLI-in-UI commands: "
                     "/skills | /run <skill_id> [k=v] | /status | /disk | /fleet | /doctor | "
                     "/advice | /ledger | /gaps | /drills | /webscan | /scan <path> | /pair [CODE] | "
-                    "/c2 <attest|elevated|containment|normal> [node] | /layout <command_center|incident_response|fleet_c2|ai_lab|minimal_tier0>"
+                    "/c2 <attest|elevated|containment|normal> [node] | /layout <preset> | /ui <prompt> "
+                    "(Or open the top-bar CLI Console dropdown for full tab-complete, man pages, pipes & runbooks!)"
                 ),
             }
         if cmd == "/skills":
@@ -400,6 +321,14 @@ class UnityAIRouter:
             if preset not in DEFAULT_GENUI_PRESETS:
                 return {"ok": False, "provider": "cli_in_ui", "error": f"Unknown preset '{preset}'. Choices: {', '.join(DEFAULT_GENUI_PRESETS)}"}
             return self._dispatch_intent({"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS[preset]}, text=raw, provider="cli_in_ui")
+        if cmd in ("/ui", "/genui") and rest:
+            bp = synthesize_genui_blueprint(
+                " ".join(rest),
+                role=self.executor.role,
+                fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
+                skills=self.executor.list_skills(),
+            )
+            return self._dispatch_intent({"intent": "genui", "blueprint": bp}, text=raw, provider="cli_in_ui")
         if cmd == "/run" and rest:
             sid = rest[0]
             params: Dict[str, Any] = {}
@@ -449,7 +378,7 @@ class UnityAIRouter:
         kind = intent.get("intent", "chat")
 
         if kind == "genui":
-            bp = validate_genui_blueprint(intent["blueprint"])
+            bp = validate_genui_blueprint(intent["blueprint"], allowed_skill_ids=self._allowed_skill_ids())
             return {
                 "ok": True,
                 "provider": provider,
@@ -520,32 +449,46 @@ class UnityAIRouter:
             "intent": "chat",
             "reply": str(custom_reply) if custom_reply else (
                 f"Unity AI ({self.executor.role.upper()} mode, engine={self.provider}) ready. "
-                "Ask in plain English or type /help for CLI-in-UI slash commands (e.g. /doctor, /fleet, /advice, /scan /tmp, /layout incident_response)."
+                "Ask in plain English, synthesize any custom UI ('build a service manager' / 'build a war room for laptop-tier0-sandbox'), "
+                "or open the top-bar CLI Console dropdown."
             ),
         }
 
     def _deterministic_plan(self, text: str, *, current_blueprint: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         low = text.lower()
+        allowed_ids = self._allowed_skill_ids()
 
         if any(tok in low for tok in ("git push", "sftp-mirror", "publish-release", "repo-push")):
             return {"intent": "run_skill", "skill_id": "forbidden_publish_action", "params": {}}
 
-        # Conversational layout refinement ("add usbguard to my dashboard")
-        if current_blueprint is not None and any(w in low for w in ("layout", "dashboard", "workspace", "widget", "panel")):
-            refined = refine_blueprint_conversationally(current_blueprint, text)
+        # Conversational layout refinement ("add usbguard to my dashboard", "add a chart of fleet attestation", "rename workspace to ...")
+        if current_blueprint is not None and any(
+            w in low for w in ("layout", "dashboard", "workspace", "widget", "panel", "chart", "table", "form", "full width", "rename")
+        ):
+            refined = refine_blueprint_conversationally(
+                current_blueprint,
+                text,
+                role=self.executor.role,
+                allowed_skill_ids=allowed_ids,
+            )
             if refined is not None:
                 return {"intent": "genui", "blueprint": refined}
 
-        if any(w in low for w in ("layout", "dashboard", "widget", "genui", "redesign", "compose view")):
-            if "incident" in low or "breach" in low or "containment" in low:
-                return {"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS["incident_response"]}
-            if "fleet" in low or "c2" in low or "node" in low:
-                return {"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS["fleet_c2"]}
-            if "ai" in low or "drill" in low or "webshield" in low or "lab" in low:
-                return {"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS["ai_lab"]}
-            if "minimal" in low or "compact" in low or "tier 0" in low:
-                return {"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS["minimal_tier0"]}
-            return {"intent": "genui", "blueprint": DEFAULT_GENUI_PRESETS["command_center"]}
+        # True GenUI synthesis triggers ("build a ...", "create a ...", "generate a ...", "design a ...", "war room", "wizard", "cockpit", "dashboard", "layout")
+        genui_verbs = ("build ", "create ", "generate ", "design ", "compose ", "make ", "redesign ", "switch to ", "show ")
+        genui_nouns = (
+            "layout", "dashboard", "widget", "genui", "workspace", "ui", "view", "cockpit",
+            "war room", "wizard", "manager", "station", "tool", "workbench", "tabs", "tabbed",
+        )
+        if any(n in low for n in genui_nouns) and (any(v in low for v in genui_verbs) or any(w in low for w in ("layout", "dashboard", "genui", "redesign", "war room", "wizard", "cockpit"))):
+            bp = synthesize_genui_blueprint(
+                text,
+                role=self.executor.role,
+                fleet_snapshot=self.hive_bus.get_fleet_snapshot(),
+                skills=self.executor.list_skills(),
+                current_blueprint=current_blueprint,
+            )
+            return {"intent": "genui", "blueprint": bp}
 
         m_msg = re.search(r"(?:message|notify|tell\s+node)\s+([A-Za-z0-9._-]+)\s*[:,-]\s*(.+)$", text, re.I)
         if m_msg:
@@ -679,16 +622,18 @@ class UnityAIRouter:
             {"id": s["id"], "risk": s["risk"], "params": s["params_schema"], "desc": s["description"]}
             for s in self.executor.list_skills()
         ]
+        fleet_nodes = [n["node_id"] for n in self.hive_bus.get_fleet_snapshot().get("nodes", [])]
         return (
-            "You are FritShield Unity AI control-center router. Output ONLY valid JSON (no markdown).\n"
+            "You are FritShield Unity AI control-center & Generative UI v2 architect. Output ONLY valid JSON (no markdown).\n"
             "Never suggest arbitrary shell commands or internal git push/release scripts.\n"
             "Choose one intent:\n"
             '1) {"intent":"run_skill","skill_id":"<id from catalog>","params":{...}}\n'
-            '2) {"intent":"genui","blueprint":{"name":"...","description":"...","widgets":[{"type":"<allowed_widget>","title":"...","col_span":6}]}}\n'
+            '2) {"intent":"genui","blueprint":{"name":"...","description":"...","widgets":[...]}}\n'
             '3) {"intent":"fleet_message","to_node":"<node_id or BROADCAST>","message":"..."}\n'
             '4) {"intent":"chat","reply":"<concise helpful answer>"}\n'
-            f"Allowed widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
-            f"Role={self.executor.role}. Catalog={json.dumps(skills_brief)}"
+            f"{genui_schema_prompt_hint()}"
+            f"Legacy widgets: {sorted(ALLOWED_WIDGET_TYPES)}\n"
+            f"Role={self.executor.role}. PairedNodes={fleet_nodes}. Catalog={json.dumps(skills_brief)}"
         )
 
     def _try_ollama_plan(self, text: str) -> Optional[Dict[str, Any]]:
@@ -700,9 +645,9 @@ class UnityAIRouter:
             "format": "json",
             "messages": [
                 {"role": "system", "content": self._build_planner_system_prompt()},
-                {"role": "user", "content": f"<USER_REQUEST>{text[:800]}</USER_REQUEST>"},
+                {"role": "user", "content": f"<USER_REQUEST>{text[:1600]}</USER_REQUEST>"},
             ],
-            "options": {"temperature": 0.1, "num_predict": 320},
+            "options": {"temperature": 0.15, "num_predict": 1024},
         }
         req = urllib.request.Request(
             self.ollama_url,
@@ -711,8 +656,8 @@ class UnityAIRouter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                body = json.loads(resp.read(32768).decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                body = json.loads(resp.read(131072).decode("utf-8"))
             content = ((body.get("message") or {}).get("content") or "").strip()
             parsed = json.loads(content)
             if isinstance(parsed, dict) and parsed.get("intent") in ("run_skill", "genui", "fleet_message", "chat"):
@@ -722,15 +667,15 @@ class UnityAIRouter:
         return None
 
     def _try_cloud_gemini_plan(self, text: str) -> Optional[Dict[str, Any]]:
-        """Opt-in BYOK Cloud Gemini structured intent planner (pure stdlib HTTPS, zero pip deps)."""
+        """Opt-in BYOK Cloud Gemini structured intent & GenUI planner (pure stdlib HTTPS, zero pip deps)."""
         api_key = self.cloud_keys.get_key_internal() if self.cloud_keys else ""
         if not api_key:
             return None
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.cloud_model}:generateContent"
         payload = {
             "systemInstruction": {"parts": [{"text": self._build_planner_system_prompt()}]},
-            "contents": [{"role": "user", "parts": [{"text": f"<USER_REQUEST>{text[:800]}</USER_REQUEST>"}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json", "maxOutputTokens": 384},
+            "contents": [{"role": "user", "parts": [{"text": f"<USER_REQUEST>{text[:1600]}</USER_REQUEST>"}]}],
+            "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json", "maxOutputTokens": 1200},
         }
         req = urllib.request.Request(
             url,
@@ -739,8 +684,8 @@ class UnityAIRouter:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                body = json.loads(resp.read(65536).decode("utf-8"))
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = json.loads(resp.read(131072).decode("utf-8"))
             candidates = body.get("candidates") or []
             if not candidates:
                 return None
