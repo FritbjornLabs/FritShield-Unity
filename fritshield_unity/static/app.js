@@ -28,6 +28,14 @@
       .replace(/"/g, "&quot;");
   }
 
+  function getFirstPendingAdviceIndex(state) {
+    const liveItems = state?.telemetry?.live_advice || [];
+    const pending = liveItems.find((it) => String(it.status || "").toLowerCase() === "pending");
+    if (!pending) return null;
+    const n = Number(pending.index);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+
   async function apiGet(path) {
     const res = await fetch(path, { cache: "no-store" });
     return res.json();
@@ -42,6 +50,11 @@
       },
       body: method === "DELETE" ? undefined : JSON.stringify(body),
     });
+    if (res.status === 401) {
+      // Service restarted with a new ephemeral session token — reload cleanly to pick it up
+      window.location.reload();
+      return { ok: false, error: "Session token refreshed; reloading HUD..." };
+    }
     return res.json();
   }
 
@@ -55,11 +68,6 @@
       if (cur == null) return "";
       if (p === "length" && Array.isArray(cur)) {
         cur = cur.length;
-      } else if (comp.source === "telemetry.journal_events") {
-        entries = (state.telemetry?.journal_events || []).slice(0, comp.limit || 10).map((ev) => ({
-          left: `[${ev.unit}] ${ev.message}`,
-          right: String(ev.severity || "info").toUpperCase(),
-        }));
       } else {
         cur = cur[p];
       }
@@ -795,7 +803,7 @@
       return `
         <div>
           <div class="node-row"><span>Cloud AI Key (BYOK)</span><span class="pill ${ckey.configured ? "pill-emerald" : "pill-gold"}">${ckey.configured ? `SET (${esc(ckey.fingerprint)})` : "NOT SET"}</span></div>
-          <div class="node-row"><span>Cloud Model</span><code>${esc(eng.cloud_model || "gemini-3.1-flash-lite")}</code></div>
+          <div class="node-row"><span>Cloud Model</span><code>${esc(eng.cloud_model || "gemini-flash-lite-latest")}</code></div>
           <div class="inline-form">
             <input id="inp-cloud-key" type="password" placeholder="Optional Gemini API key (0600 local)">
             <button class="btn btn-emerald btn-sm" id="btn-save-cloud-key" type="button">Save Key</button>
@@ -814,41 +822,49 @@
       if (!state.sandbox_mode) {
         if (!liveItems.length) {
           return `
-            <div class="muted">No pending Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
+            <div class="muted">No Host AI advice items right now (bridge ${state.telemetry?.bridge_connected ? "connected" : "offline"}).</div>
             <div class="btn-row" style="margin-top:0.45rem;">
               <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
             </div>`;
         }
-        const first = liveItems[0];
-        const idx = first.index ?? 0;
+        const pendingItems = liveItems.filter((it) => String(it.status || "").toLowerCase() === "pending");
+        const firstPending = pendingItems[0] || null;
+        const idx = firstPending && Number.isFinite(Number(firstPending.index)) ? Number(firstPending.index) : null;
+        const displayItems = pendingItems.length ? pendingItems : liveItems;
         return `
           <div>
-            ${liveItems
+            ${displayItems
               .slice(0, 3)
               .map(
                 (it, i) => `
               <div class="node-row">
-                <span>#${esc(it.index ?? i)} ${esc(it.anomaly || it.title || it.code || "Pending Advice")}</span>
-                <span class="pill pill-gold">${esc(it.risk || "review")}</span>
+                <span>#${esc(it.index ?? (i + 1))} ${esc(it.anomaly || it.title || it.root_cause || it.code || it.component || "Advice Item")}</span>
+                <span class="pill ${String(it.status || "").toLowerCase() === "pending" ? "pill-gold" : "pill-emerald"}">${esc(it.status || it.risk || "review")}</span>
               </div>`
               )
               .join("")}
+            ${!pendingItems.length ? '<div class="muted" style="margin-top:0.35rem;">All listed advice items are already resolved; no pending items to escalate or apply.</div>' : ""}
           </div>
           <div class="btn-row" style="margin-top:0.45rem;">
             <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-            <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
-            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>
+            ${
+              idx !== null
+                ? `<button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Escalate #${esc(idx)}</button>
+            <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: idx }))}' type="button">Apply #${esc(idx)}</button>`
+                : ""
+            }
           </div>`;
       }
+      const sandboxIdx = getFirstPendingAdviceIndex(state) ?? 1;
       return `
         <div>
-          <div class="node-row"><span>#0 EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
+          <div class="node-row"><span>#${esc(sandboxIdx)} EDR_KERNEL_MODULE_ACTIVITY</span><span class="pill pill-cyan">low &bull; 92%</span></div>
           <div class="muted" style="margin:0.35rem 0;">Routine desktop modprobe event awaiting review, Cloud escalation, or safe remediation.</div>
         </div>
         <div class="btn-row" style="margin-top:0.45rem;">
           <button class="btn btn-sm" data-quick-skill="sentinel_advice" type="button">Refresh Queue</button>
-          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='{"index":0}' type="button">Escalate #0 &rarr; Cloud</button>
-          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='{"index":0}' type="button">Apply #0</button>
+          <button class="btn btn-gold btn-sm" data-quick-skill="escalate_advice" data-params='${esc(JSON.stringify({ index: sandboxIdx }))}' type="button">Escalate #${esc(sandboxIdx)} &rarr; Cloud</button>
+          <button class="btn btn-emerald btn-sm" data-quick-skill="apply_advice" data-params='${esc(JSON.stringify({ index: sandboxIdx }))}' type="button">Apply #${esc(sandboxIdx)}</button>
         </div>`;
     }
     if (w.type === "c2_command_panel") {
@@ -962,7 +978,7 @@
         )
         .join("");
       const pairControl = isHost
-        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
+        ? `<div class="inline-form"><button class="btn btn-emerald btn-sm" data-quick-skill="generate_pair_code" type="button">Generate Pairing Key</button><button class="btn btn-cyan btn-sm" data-quick-skill="generate_mobile_pair_code" data-params='{"role":"mobile_operator"}' type="button">Pair MobileMan Phone</button><button class="btn btn-sm" data-quick-skill="dispatch_node_command" data-params='{"node_id":"*","cmd":"suite_update"}' type="button">Push Update to Nodes</button></div>`
         : `<div class="inline-form"><input id="node-pair-input" placeholder="FRIT-XXXX-XXXX-XXXX"><button class="btn btn-emerald btn-sm" id="btn-node-pair" type="button">Pair With Host</button></div>`;
       return `<div>${rows || '<div class="muted">No nodes paired yet.</div>'}</div>${pairControl}`;
     }
@@ -1240,6 +1256,8 @@
           <span class="pill pill-cyan">${esc(it.provider)} &bull; ${esc(it.intent)}</span>
         </div>
         <div>${esc(it.reply)}</div>
+        ${it.barcode_svg ? `<div class="barcode-card" style="background:#ffffff;padding:12px;border-radius:8px;display:inline-block;margin:8px 0;box-shadow:0 2px 6px rgba(0,0,0,0.3);">${it.barcode_svg}</div>` : ""}
+        ${it.pair_url ? `<div style="margin:4px 0;"><a href="${esc(it.pair_url)}" target="_blank" style="color:#06b6d4;text-decoration:underline;word-break:break-all;font-size:0.85em;">${esc(it.pair_url)}</a></div>` : ""}
         ${it.output ? `<pre>${esc(it.output)}</pre>` : ""}
       </div>`
       )
@@ -1346,7 +1364,14 @@
           const first = (currentState.fleet.nodes || [])[0];
           defaults.node_id = first ? first.node_id : "laptop-tier0-sandbox";
         }
-        if (sid === "escalate_advice" || sid === "apply_advice") defaults.index = 0;
+        if (sid === "escalate_advice" || sid === "apply_advice") {
+          const pendingIdx = getFirstPendingAdviceIndex(currentState);
+          if (!currentState.sandbox_mode && pendingIdx === null) {
+            window.alert("No pending advice items available to escalate or apply.");
+            return;
+          }
+          defaults.index = pendingIdx ?? 1;
+        }
         if (sid === "usbguard_allow_device" || sid === "usbguard_block_device") defaults.device_id = 1;
         if (sid === "pair_with_host") {
           const code = window.prompt("Enter Host pairing key (FRIT-XXXX-XXXX-XXXX):", "");

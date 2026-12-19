@@ -67,7 +67,7 @@ class UnityRuntime:
         provider: str = "deterministic",
         use_ollama: bool = False,
         ollama_model: str = "gemma4-fast",
-        cloud_model: str = "gemini-3.1-flash-lite",
+        cloud_model: str = "gemini-flash-lite-latest",
     ) -> None:
         self.sandbox_mode = bool(sandbox_mode)
         self.state_dir = Path(
@@ -165,6 +165,14 @@ class UnityRuntime:
             "reply": str(res.get("reply") or res.get("error") or res.get("title") or "Done"),
             "output": raw_out[:4000],
         }
+        if res.get("barcode_svg"):
+            entry["barcode_svg"] = str(res.get("barcode_svg"))
+        elif isinstance(res.get("execution"), dict) and res["execution"].get("barcode_svg"):
+            entry["barcode_svg"] = str(res["execution"].get("barcode_svg"))
+        if res.get("pair_url"):
+            entry["pair_url"] = str(res.get("pair_url"))
+        elif isinstance(res.get("execution"), dict) and res["execution"].get("pair_url"):
+            entry["pair_url"] = str(res["execution"].get("pair_url"))
         with self._lock:
             self.stage_transcript.append(entry)
             if len(self.stage_transcript) > 40:
@@ -533,7 +541,7 @@ def main() -> int:
     parser.add_argument("--provider", choices=("deterministic", "local_ollama", "cloud_gemini", "hybrid_auto"), default="deterministic")
     parser.add_argument("--use-ollama", action="store_true", help="Shortcut for --provider local_ollama")
     parser.add_argument("--ollama-model", default="gemma4-fast")
-    parser.add_argument("--cloud-model", default="gemini-3.1-flash-lite")
+    parser.add_argument("--cloud-model", default="gemini-flash-lite-latest")
     parser.add_argument("--open-browser", action="store_true", help="Launch Unity HUD in local desktop browser")
     args = parser.parse_args()
 

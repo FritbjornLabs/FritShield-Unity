@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -60,6 +61,60 @@ NODE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 PAIR_CODE_RE = re.compile(r"^[A-Z0-9-]{6,40}$")
 SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@+-]+$")
 INT_ID_RE = re.compile(r"^[0-9]{1,6}$")
+
+
+def _resolve_script_path(rel_path: str) -> str:
+    """Resolve an installed operator script under /opt/sentinel-healer with repo fallback."""
+    opt_path = Path("/opt/sentinel-healer") / rel_path
+    if opt_path.is_file():
+        return str(opt_path)
+    repo_fallback = Path.home() / "sentinel-stack" / rel_path
+    if repo_fallback.is_file():
+        return str(repo_fallback)
+    return str(opt_path)
+
+
+def _resolve_python_bin(*, prefer_venv: bool = False) -> str:
+    if prefer_venv:
+        venv_py = Path("/opt/sentinel-healer/venv/bin/python")
+        if venv_py.is_file():
+            return str(venv_py)
+    return "/usr/bin/python3"
+
+
+def _resolve_webshield_paths() -> Tuple[str, str]:
+    """Locate the installed website-sentinel-agent venv Python and entrypoint."""
+    for base in (
+        Path("/opt/sentinel-healer/website-sentinel-agent"),
+        Path.home() / "sentinel-stack" / "website-sentinel-agent",
+    ):
+        script = base / "sentinel_agent.py"
+        if script.is_file():
+            py = base / "venv" / "bin" / "python"
+            return (str(py) if py.is_file() else "/usr/bin/python3", str(script))
+    return (
+        "/opt/sentinel-healer/website-sentinel-agent/venv/bin/python",
+        "/opt/sentinel-healer/website-sentinel-agent/sentinel_agent.py",
+    )
+
+
+def _build_rotate_keys_params() -> Dict[str, Any]:
+    """Build schema-valid ROTATE_NODE_KEYS stage='propose' payload for push-c2."""
+    payload: Dict[str, Any] = {
+        "stage": "propose",
+        "rotation_id": str(uuid.uuid4()),
+        "key_type": "node_hmac",
+        "challenge_nonce": secrets.token_hex(24),
+        "grace_seconds": 300,
+    }
+    try:
+        from sentinel_modules.c2_protocol import export_x25519_pubkey_b64, generate_x25519_keypair
+
+        _, x_pub = generate_x25519_keypair()
+        payload["host_x25519_pubkey_b64"] = export_x25519_pubkey_b64(x_pub)
+    except Exception:
+        pass
+    return payload
 
 
 class SkillSecurityError(ValueError):
@@ -475,8 +530,8 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             role="host",
             risk="privileged",
             requires_root=True,
-            params_schema={"index": "Pending advice index (e.g. 0)"},
-            examples=("escalate advice 0",),
+            params_schema={"index": "Pending advice index (1-based, e.g. 1)"},
+            examples=("escalate advice 1",),
         ),
         SkillSpec(
             id="apply_advice",
@@ -486,8 +541,8 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             role="host",
             risk="privileged",
             requires_root=True,
-            params_schema={"index": "Pending advice index (e.g. 0)"},
-            examples=("apply advice 0",),
+            params_schema={"index": "Pending advice index (1-based, e.g. 1)"},
+            examples=("apply advice 1",),
         ),
         SkillSpec(
             id="test_alert",
@@ -525,8 +580,8 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             category="AI & Triage",
             description="Recompile Knowledgebank v2.1 Modelfiles and rebuild gemma4-fast / gemma4-smart in Ollama.",
             role="host",
-            risk="mutating",
-            requires_root=False,
+            risk="privileged",
+            requires_root=True,
             examples=("rebuild gemma models",),
         ),
         SkillSpec(
@@ -570,6 +625,21 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             risk="privileged",
             requires_root=True,
             examples=("generate a pairing key", "/pair"),
+        ),
+        SkillSpec(
+            id="generate_mobile_pair_code",
+            title="Generate MobileMan Phone Pairing Key",
+            category="Fleet",
+            description="Issue a single-use 10-minute MobileMan HTTPS (:8791) pairing key with scannable QR barcode & SSH prefill.",
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={
+                "role": "Optional role: mobile_operator (default) or mobile_viewer",
+                "ssh_user": "Optional SSH login user (defaults to current desktop user)",
+                "ssh_key": "Optional SSH public key (string or path) to authorize upon pairing",
+            },
+            examples=("generate mobile operator code", "pair phone", "mobileman pairing key"),
         ),
         SkillSpec(
             id="dispatch_node_command",
@@ -631,6 +701,17 @@ def default_skill_catalog() -> Dict[str, SkillSpec]:
             requires_root=True,
             params_schema={"node_id": "Target node ID or '*' for BROADCAST"},
             examples=("purge ai context on workstation-tier2-sandbox",),
+        ),
+        SkillSpec(
+            id="revoke_hive_node",
+            title="Revoke Paired Node & Token",
+            category="Fleet C2",
+            description="Revoke a paired node's authentication token and evict it from the Host Hive.",
+            role="host",
+            risk="privileged",
+            requires_root=True,
+            params_schema={"node_id": "Target node ID to revoke (e.g. laptop-02)"},
+            examples=("revoke node laptop-02",),
         ),
         SkillSpec(
             id="post_install_doctor_fix",
@@ -799,21 +880,21 @@ class SkillExecutor:
             )
             argv = ["pkexec", "/usr/bin/systemctl", "start", *units.split(",")]
         elif spec.id == "escalate_advice":
-            idx = _validate_int_id(params.get("index", 0), "index")
+            idx = _validate_int_id(params.get("index", 1), "index")
             clean["index"] = int(idx)
-            argv = ["pkexec", "/usr/local/bin/sentinel-healer", "escalate", idx]
+            argv = ["pkexec", "/usr/local/bin/sentinel-healer", "escalate", idx, "--yes"]
         elif spec.id == "apply_advice":
-            idx = _validate_int_id(params.get("index", 0), "index")
+            idx = _validate_int_id(params.get("index", 1), "index")
             clean["index"] = int(idx)
-            argv = ["pkexec", "/usr/local/bin/sentinel-healer", "apply-advice", idx]
+            argv = ["pkexec", "/usr/local/bin/sentinel-healer", "apply-advice", idx, "--yes"]
         elif spec.id == "test_alert":
             argv = ["pkexec", "/usr/local/bin/sentinel-healer", "test-alert"]
         elif spec.id == "run_gemma_drills":
-            argv = ["/usr/bin/python3", "/opt/sentinel-healer/scripts/run_gemma_drills.py", "--model", "gemma4-fast"]
+            argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/run_gemma_drills.py"), "--model", "gemma4-fast"]
         elif spec.id == "escalate_gaps_cloud":
-            argv = ["/usr/bin/python3", "/opt/sentinel-healer/scripts/train_gemma_from_gaps.py", "--escalate", "cloud"]
+            argv = [_resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/train_gemma_from_gaps.py"), "--escalate", "cloud"]
         elif spec.id == "rebuild_gemma_models":
-            argv = ["/usr/bin/python3", "/opt/sentinel-healer/scripts/build_gemma_modelfiles.py", "--rebuild"]
+            argv = ["pkexec", _resolve_python_bin(prefer_venv=True), _resolve_script_path("scripts/train_gemma_from_gaps.py"), "--rebuild-ollama"]
         elif spec.id == "usbguard_allow_device":
             did = _validate_int_id(params.get("device_id"), "device_id")
             clean["device_id"] = int(did)
@@ -823,7 +904,8 @@ class SkillExecutor:
             clean["device_id"] = int(did)
             argv = ["pkexec", "/usr/bin/usbguard", "block-device", "-p", did]
         elif spec.id == "webshield_baseline":
-            argv = ["/opt/sentinel-healer/website-sentinel-agent/venv/bin/python", "/opt/sentinel-healer/website-sentinel-agent/sentinel_agent.py", "--baseline"]
+            ws_py, ws_script = _resolve_webshield_paths()
+            argv = [ws_py, ws_script, "--baseline"]
         elif spec.id == "generate_pair_code":
             argv = [
                 "pkexec",
@@ -834,6 +916,27 @@ class SkillExecutor:
                 "600",
                 "--start-if-inactive",
             ]
+        elif spec.id == "generate_mobile_pair_code":
+            m_role = str(params.get("role") or "mobile_operator").strip().lower()
+            if m_role not in ("mobile_operator", "mobile_viewer"):
+                raise SkillSecurityError(f"Invalid mobile pairing role {m_role!r}; expected mobile_operator or mobile_viewer")
+            clean["role"] = m_role
+            argv = [
+                "pkexec",
+                "/usr/bin/python3",
+                "/opt/sentinel-healer/fritnet_hive.py",
+                "pair",
+                "--role",
+                m_role,
+                "--ttl",
+                "600",
+                "--qr",
+                "--start-if-inactive",
+            ]
+            if params.get("ssh_user"):
+                argv.extend(["--ssh-user", str(params["ssh_user"]).strip()])
+            if params.get("ssh_key"):
+                argv.extend(["--ssh-key", str(params["ssh_key"]).strip()])
         elif spec.id == "dispatch_node_command":
             raw_target = _validate_node_id(params.get("node_id") or "*", allow_broadcast=True)
             cmd_name = str(params.get("cmd") or "").strip()
@@ -868,7 +971,7 @@ class SkillExecutor:
                 "--node",
                 "BROADCAST" if raw_target == "*" else raw_target,
                 "--action",
-                "enforce_posture",
+                "ENFORCE_POSTURE",
                 "--params",
                 json.dumps({"posture": posture}),
             ]
@@ -884,7 +987,9 @@ class SkillExecutor:
                 "--node",
                 "BROADCAST" if raw_target == "*" else raw_target,
                 "--action",
-                "attest_integrity",
+                "ATTEST_INTEGRITY",
+                "--params",
+                "{}",
             ]
         elif spec.id == "c2_rotate_keys":
             nid = _validate_node_id(params.get("node_id"))
@@ -898,7 +1003,9 @@ class SkillExecutor:
                 "--node",
                 nid,
                 "--action",
-                "rotate_keys",
+                "ROTATE_NODE_KEYS",
+                "--params",
+                json.dumps(_build_rotate_keys_params()),
             ]
         elif spec.id == "c2_purge_context":
             raw_target = _validate_node_id(params.get("node_id") or "*", allow_broadcast=True)
@@ -912,10 +1019,29 @@ class SkillExecutor:
                 "--node",
                 "BROADCAST" if raw_target == "*" else raw_target,
                 "--action",
-                "purge_local_ai_context",
+                "PURGE_LOCAL_CONTEXT",
+                "--params",
+                json.dumps(
+                    {
+                        "targets": ["ollama_sessions", "agent_hands_cache", "tmp_triage_cache"],
+                        "preserve_forensics": True,
+                    }
+                ),
+            ]
+        elif spec.id == "revoke_hive_node":
+            raw_target = _validate_node_id(params.get("node_id"), allow_broadcast=False)
+            clean["node_id"] = raw_target
+            target_node = raw_target
+            argv = [
+                "pkexec",
+                "/usr/bin/python3",
+                "/opt/sentinel-healer/fritnet_hive.py",
+                "revoke-node",
+                "--node",
+                raw_target,
             ]
         elif spec.id == "post_install_doctor_fix":
-            argv = ["pkexec", "/usr/bin/bash", "/opt/sentinel-healer/scripts/post-install-check.sh", "--fix"]
+            argv = ["pkexec", "/usr/bin/bash", _resolve_script_path("scripts/post-install-check.sh"), "--fix"]
         elif spec.id == "pair_with_host":
             pcode = _validate_pair_code(params.get("pair_code"))
             clean["pair_code"] = pcode
@@ -1095,6 +1221,17 @@ class SkillExecutor:
             "duration_ms": duration_ms,
             "output": output,
         }
+        if spec.id == "generate_mobile_pair_code" and rc == 0:
+            m_url = re.search(r"MobileMan HTTPS pair URL:\s*(\S+)", output)
+            if m_url:
+                try:
+                    from sentinel_modules.qr_code import render_svg_qr, render_terminal_qr
+                    p_url = m_url.group(1).strip()
+                    result["pair_url"] = p_url
+                    result["barcode_svg"] = render_svg_qr(p_url)
+                    result["barcode_terminal"] = render_terminal_qr(p_url)
+                except Exception:
+                    pass
         self.audit.append(
             "skill_executed",
             {
@@ -1305,6 +1442,18 @@ class SkillExecutor:
     def _simulate_sandbox_mutation(self, spec: SkillSpec, argv: List[str], params: Dict[str, Any]) -> str:
         if spec.id == "generate_pair_code" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "issued": self.hive_bus.issue_sandbox_pair_code()}, indent=2)
+        if spec.id == "generate_mobile_pair_code" and self.hive_bus is not None:
+            code = self.hive_bus.issue_sandbox_pair_code()
+            p_url = f"https://127.0.0.1:8791/app/#pair={code}&fp=sandboxca000000&ssh_user=someone&ssh_host=127.0.0.1&ssh_port=22"
+            from sentinel_modules.qr_code import render_svg_qr, render_terminal_qr
+            return json.dumps({
+                "sandbox": True,
+                "role": params.get("role", "mobile_operator"),
+                "issued": code,
+                "pair_url": p_url,
+                "barcode_svg": render_svg_qr(p_url),
+                "barcode_terminal": render_terminal_qr(p_url),
+            }, indent=2)
         if spec.id == "pair_with_host" and self.hive_bus is not None:
             return json.dumps({"sandbox": True, "paired": self.hive_bus.redeem_sandbox_pair_code(params["pair_code"])}, indent=2)
         if spec.id == "dispatch_node_command" and self.hive_bus is not None:
@@ -1317,6 +1466,11 @@ class SkillExecutor:
         if spec.id in ("c2_attest_node", "c2_rotate_keys", "c2_purge_context") and self.hive_bus is not None:
             return json.dumps(
                 {"sandbox": True, "c2_directive": self.hive_bus.dispatch_hub_command(params["node_id"], spec.id)},
+                indent=2,
+            )
+        if spec.id == "revoke_hive_node" and self.hive_bus is not None:
+            return json.dumps(
+                {"sandbox": True, "revoked": self.hive_bus.revoke_sandbox_node(params["node_id"])},
                 indent=2,
             )
         return (
